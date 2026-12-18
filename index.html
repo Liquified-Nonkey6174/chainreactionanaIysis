@@ -113,8 +113,9 @@
   <div class="sub">
     Plays out like a real game — click a cell to move, using algebraic notation (files a→ left-to-right,
     ranks 1→ bottom-to-top; e.g. on 5×5, a1 is bottom-left, e5 is top-right). A real minimax search with
-    alpha-beta pruning keeps deepening in the background for as long as the position sits still, the same
-    way a chess engine keeps thinking — not a fixed shallow guess.
+    alpha-beta pruning keeps deepening in a background thread for as long as the position sits still, the same
+    way a chess engine keeps thinking — not a fixed shallow guess. What it learns is kept as you move, step back
+    or undo, so revisiting a position picks up where it left off.
   </div>
 
   <div class="top-controls">
@@ -193,32 +194,15 @@
     reply the opponent could make at each step was checked, not guessed. That's a genuine proof, exactly the
     way a chess engine's "mate in N" is. Outside of that, the eval number is the engine's best current estimate
     and can still change as it searches deeper — same as watching a chess engine's number move around before
-    it's had enough time to fully resolve the position. Two-player only; board sizes are kept modest here
-    (max 8×8) because full-width minimax search only stays fast enough to be useful at this scale — a real
-    5×5+ board can still reach meaningful depth in well under a second, but larger boards or many pieces in
-    play will start to noticeably slow the search down, same as any exhaustive search would.
+    it's had enough time to fully resolve the position. "#N" means the side to move wins by its Nth move.
+    Two-player only. For reference, 4×4 has been solved outright by a separate exhaustive solver: the first
+    player wins by opening in one of the four centre cells (b2, b3, c2, c3); corner and edge openings lose.
+    5×5 has not been solved — whole games run too long for a browser search to reach the end from the opening.
   </div>
 </div>
 
 <script>
-// ======== ENGINE (verified core logic) ========
-function aiOrthoNeighbors(r, c, size) {
-  var dirs = [[r-1,c],[r+1,c],[r,c-1],[r,c+1]];
-  var res = [];
-  for (var i = 0; i < dirs.length; i++) {
-    var nr = dirs[i][0], nc = dirs[i][1];
-    if (nr >= 0 && nr < size && nc >= 0 && nc < size) res.push([nr, nc]);
-  }
-  return res;
-}
-function aiAdjacentToOpponentThree(b, size, r, c, turn) {
-  var nbrs = aiOrthoNeighbors(r, c, size);
-  for (var i = 0; i < nbrs.length; i++) {
-    var cell = b[nbrs[i][0]][nbrs[i][1]];
-    if (cell.owner >= 0 && cell.owner !== turn && cell.dots === 3) return true;
-  }
-  return false;
-}
+// ======== GAME RULES (used by the board UI) ========
 function simCloneBoard(b) {
   var size = b.length;
   var copy = new Array(size);
@@ -228,24 +212,17 @@ function simCloneBoard(b) {
   }
   return copy;
 }
-// Iterative (not recursive) cascade resolver — long chains can overflow the
-// call stack otherwise. Returns false (rather than hanging) if a cascade
-// doesn't settle within a generous cap — cascades are mathematically
-// guaranteed to eventually stabilize, but rare configurations can genuinely
-// need an extreme number of steps, so any caller must handle this gracefully
-// rather than trust a board that didn't finish resolving.
+// Full-board rescan cascade resolver: every cell holding 4+ dots explodes in
+// one round (in index order), then the board is rescanned. This is the rule
+// definition; the engine's fast resolver below reproduces it exactly.
+// Returns false if the cascade doesn't settle within the cap AND nobody has
+// been wiped out (a genuinely undecided, never-ending cascade).
 function simResolveExplosions(b, size, maxIters, numPlayers) {
   var iters = 0;
   var cap = maxIters || 20000;
   while (true) {
     iters++;
     if (iters > cap) {
-      // The cascade never settled into a stable (all cells < 4 dots) state
-      // within the cap — but if it's already swept the board (the other
-      // player owns zero cells), the game is decided regardless of whether
-      // dots ever stop bouncing around inside the winner's own territory.
-      // Only a genuine deadlock — both players still holding cells, with no
-      // resolution in sight — should actually be rejected.
       var alive = simAliveCounts(b, size, numPlayers || 2);
       var decided = false;
       for (var p = 0; p < alive.length; p++) if (alive[p] === 0) decided = true;
@@ -287,554 +264,8 @@ function simAliveCounts(b, size, numPlayers) {
       if (b[r][c].owner >= 0 && b[r][c].owner < numPlayers) counts[b[r][c].owner]++;
   return counts;
 }
-function simEvaluate(b, size, numPlayers, forPlayer) {
-  var myDots = 0, myCells = 0, oppDots = 0, oppCells = 0, captureValue = 0, threatValue = 0;
-  for (var r = 0; r < size; r++) {
-    for (var c = 0; c < size; c++) {
-      var cell = b[r][c];
-      if (cell.owner < 0) continue;
-      if (cell.owner === forPlayer) {
-        myDots += cell.dots; myCells++;
-        if (cell.dots === 3 && aiAdjacentToOpponentThree(b, size, r, c, forPlayer)) captureValue += 2;
-        if (cell.dots === 2 && aiAdjacentToOpponentThree(b, size, r, c, forPlayer)) threatValue -= 1.5;
-      } else if (cell.owner < numPlayers) {
-        oppDots += cell.dots; oppCells++;
-      }
-    }
-  }
-  return (myDots - oppDots) + (myCells - oppCells) * 0.5 + captureValue + threatValue;
-}
-
-var WIN_SCORE = 1000000;
-var nodesVisited = 0;
-var searchDeadline = 0;
-var searchTimedOut = false;
-
-// ---- Fast search internals: everything below operates on flat typed arrays
-// (owner: Int8Array, dots: Uint8Array, indexed r*size+c) instead of the
-// {owner,dots} object grid used by the rest of the app. The object grid is
-// still what rendering/gameplay use — boardToTyped() converts once per
-// analysis call, and the search itself mutates the typed arrays in place and
-// undoes each move after exploring it, instead of cloning the whole board at
-// every node. That clone-per-node was the main cost: for an 8x8 board it
-// meant allocating 64 fresh objects on every single move tried, at every
-// node, at every depth — multiplied across a tree with thousands to millions
-// of nodes, that's a lot of garbage-collector pressure for no reason, since
-// every move a search tries gets undone anyway once that branch is explored.
-var neighborListCache = {};
-function getNeighborLists(size) {
-  if (neighborListCache[size]) return neighborListCache[size];
-  var lists = new Array(size * size);
-  for (var r = 0; r < size; r++) {
-    for (var c = 0; c < size; c++) {
-      var idx = r * size + c;
-      var nbrs = [];
-      if (r > 0) nbrs.push(idx - size);
-      if (r < size - 1) nbrs.push(idx + size);
-      if (c > 0) nbrs.push(idx - 1);
-      if (c < size - 1) nbrs.push(idx + 1);
-      lists[idx] = nbrs;
-    }
-  }
-  neighborListCache[size] = lists;
-  return lists;
-}
-var radiusListCache = {};
-function getRadiusLists(size) {
-  if (radiusListCache[size]) return radiusListCache[size];
-  var lists = new Array(size * size);
-  for (var r = 0; r < size; r++) {
-    for (var c = 0; c < size; c++) {
-      var cands = [];
-      for (var dr = -2; dr <= 2; dr++) {
-        for (var dc = -2; dc <= 2; dc++) {
-          if (dr === 0 && dc === 0) continue;
-          var isCardinal = (dr === 0 || dc === 0);
-          var dist = Math.abs(dr) + Math.abs(dc);
-          var nr = r + dr, nc = c + dc;
-          if (nr < 0 || nr >= size || nc < 0 || nc >= size) continue;
-          if (isCardinal && dist <= 2) cands.push(nr * size + nc);
-          else if (!isCardinal && Math.abs(dr) <= 1 && Math.abs(dc) <= 1) cands.push(nr * size + nc);
-        }
-      }
-      lists[r * size + c] = cands;
-    }
-  }
-  radiusListCache[size] = lists;
-  return lists;
-}
-function boardToTyped(b, size) {
-  var n = size * size;
-  var owner = new Int8Array(n), dots = new Uint8Array(n);
-  for (var r = 0; r < size; r++) {
-    for (var c = 0; c < size; c++) {
-      var idx = r * size + c;
-      owner[idx] = b[r][c].owner;
-      dots[idx] = b[r][c].dots;
-    }
-  }
-  return { owner: owner, dots: dots };
-}
-function isBlockedByRadiusT(ownerArr, radiusLists, idx) {
-  var cands = radiusLists[idx];
-  for (var i = 0; i < cands.length; i++) if (ownerArr[cands[i]] >= 0) return true;
-  return false;
-}
-function adjacentToOpponentThreeT(ownerArr, dotsArr, neighborLists, idx, turn) {
-  var nbrs = neighborLists[idx];
-  for (var i = 0; i < nbrs.length; i++) {
-    var n = nbrs[i];
-    if (ownerArr[n] >= 0 && ownerArr[n] !== turn && dotsArr[n] === 3) return true;
-  }
-  return false;
-}
-function evaluateT(ownerArr, dotsArr, size, numPlayers, forPlayer, neighborLists) {
-  var myDots = 0, myCells = 0, oppDots = 0, oppCells = 0, captureValue = 0, threatValue = 0;
-  var n = size * size;
-  for (var idx = 0; idx < n; idx++) {
-    var o = ownerArr[idx];
-    if (o < 0) continue;
-    if (o === forPlayer) {
-      var d = dotsArr[idx];
-      myDots += d; myCells++;
-      if (d === 3 && adjacentToOpponentThreeT(ownerArr, dotsArr, neighborLists, idx, forPlayer)) captureValue += 2;
-      if (d === 2 && adjacentToOpponentThreeT(ownerArr, dotsArr, neighborLists, idx, forPlayer)) threatValue -= 1.5;
-    } else if (o < numPlayers) {
-      oppDots += dotsArr[idx]; oppCells++;
-    }
-  }
-  return (myDots - oppDots) + (myCells - oppCells) * 0.5 + captureValue + threatValue;
-}
-
-// Undo-move machinery: a move (including its whole explosion cascade) can
-// touch many cells, so we snapshot each touched cell's PRE-move value the
-// first time it's touched (a "stamp" array marks what's already been
-// snapshotted this move, avoiding a full-board clear per move) and push it
-// onto a shared stack. Undoing just replays that stack backwards. The stack
-// and stamp buffers are reused across the whole search instead of being
-// reallocated per node.
-var searchTouchStamp = null, searchTouchCounter = 0;
-var searchSnapIdx = [], searchSnapOwner = [], searchSnapDots = [];
-// Cascade wave buffers — see applyMoveUndoableT below. These are safe to
-// reuse across the whole search (not just per-node) because only one
-// cascade is ever mid-resolution at a time: a node fully resolves its own
-// move (including the whole cascade) and reads the result BEFORE it
-// recurses, so by the time a deeper node starts its own cascade, these
-// buffers are free again.
-var searchWaveBuf = [], searchNextWaveBuf = [];
-var searchWaveStamp = null, searchWaveGen = 0;
-// Reused across calls instead of allocating a fresh {ok, mark} object at
-// every move tried in the search — that's millions of tiny objects over a
-// long analysis. Safe because every caller destructures .ok/.mark into
-// local variables immediately after the call, before doing anything
-// (recursing into negamaxT, in particular) that could call this function
-// again and overwrite these fields.
-var searchAppliedResult = { ok: true, mark: 0 };
-// History heuristic: whenever a move causes a beta cutoff (this branch is
-// already good enough that the opponent won't allow it — a "fail-high"),
-// that move gets a score bump weighted by depth^2 (deeper cutoffs mean more
-// pruning saved, so they're weighted more heavily). Trying high-history
-// moves first at OTHER nodes finds cutoffs faster there too. This never
-// changes what the search proves — alpha-beta is exact regardless of move
-// order — it only changes how many nodes it has to visit to prove it.
-// Persists across the whole iterative-deepening session for one position
-// (reset once per new position in kickAnalysis), not just one node, since
-// ordering information from a shallower completed depth is still a good
-// hint for a deeper search of the very same tree.
-var searchHistory = null; // Float64Array(2 * n) — [player * n + idx]
-var searchPriorityBuf = null; // Int8Array(n) scratch — priority flag per candidate, computed once per node instead of re-checked by a sort comparator
-function ensureSearchBuffers(n) {
-  if (!searchTouchStamp || searchTouchStamp.length !== n) {
-    searchTouchStamp = new Int32Array(n);
-    searchTouchCounter = 0;
-    searchWaveStamp = new Int32Array(n);
-    searchWaveGen = 0;
-    searchHistory = new Float64Array(2 * n);
-    searchPriorityBuf = new Int8Array(n);
-  }
-}
-// Not a closure — takes the stamp/arrays as explicit arguments so it isn't
-// re-allocated as a fresh function object on every move application (which
-// happens at every single search node).
-function touchCell(i, stamp, ownerArr, dotsArr) {
-  if (searchTouchStamp[i] !== stamp) {
-    searchTouchStamp[i] = stamp;
-    searchSnapIdx.push(i);
-    searchSnapOwner.push(ownerArr[i]);
-    searchSnapDots.push(dotsArr[i]);
-  }
-}
-function idxSortAsc(a, b) { return a - b; }
-// Applies one move (placement or reinforcement) plus its whole explosion
-// cascade, in-place on the typed arrays, recording an undo log.
-//
-// Cascade resolution is wave-based rather than rescan-based: every cell
-// with dots>=4 explodes together in a "wave" — processed in ascending index
-// order, so two exploders that both hit the same neighbor in the same round
-// resolve their tie exactly the way scanning the whole board would — and
-// whatever that wave's explosions newly push to 4+ dots becomes the next
-// wave, and so on. That's the identical result as rescanning the entire
-// board after every round (verified against the old rescan version across
-// thousands of random games plus adversarial mass-cascade positions), just
-// without the rescan: only cells whose dot count changed this round or last
-// can possibly have newly crossed the threshold, so only those are ever
-// candidates. The old approach scanned every single cell on the board on
-// every round of every move tried, at every node of the search — for an 8x8
-// board that's 64 wasted checks even for the very common case of a move
-// that causes no cascade at all.
-function applyMoveUndoableT(ownerArr, dotsArr, size, numPlayers, neighborLists, player, idx) {
-  searchTouchCounter++;
-  var stamp = searchTouchCounter;
-  var mark = searchSnapIdx.length;
-  touchCell(idx, stamp, ownerArr, dotsArr);
-  if (ownerArr[idx] < 0) { ownerArr[idx] = player; dotsArr[idx] = 3; }
-  else { dotsArr[idx]++; }
-
-  var wave = searchWaveBuf, nextWave = searchNextWaveBuf;
-  wave.length = 0;
-  if (dotsArr[idx] >= 4) wave.push(idx);
-  var iters = 0, cap = 20000, n = dotsArr.length;
-  while (wave.length) {
-    iters++;
-    if (iters > cap) {
-      // Same rule as real gameplay: a cascade that never settles is only a
-      // real problem if the game is still contested. If it's already swept
-      // the board (someone's down to zero cells), it's a decisive win and
-      // there's no need to keep chasing a stable dot configuration.
-      var counts = new Array(numPlayers).fill(0);
-      for (var i = 0; i < n; i++) { var o = ownerArr[i]; if (o >= 0 && o < numPlayers) counts[o]++; }
-      var decided = false;
-      for (var p = 0; p < counts.length; p++) if (counts[p] === 0) decided = true;
-      searchAppliedResult.ok = decided; searchAppliedResult.mark = mark;
-      return searchAppliedResult;
-    }
-    wave.sort(idxSortAsc);
-    searchWaveGen++;
-    var gen = searchWaveGen;
-    // Stamp every current-wave member BEFORE processing any of them, so a
-    // same-wave exploder that hits another current-wave member (two
-    // exploders adjacent to each other) never gets that member re-queued
-    // into the next wave — it's already scheduled to explode this round.
-    for (var w = 0; w < wave.length; w++) searchWaveStamp[wave[w]] = gen;
-    nextWave.length = 0;
-    for (var k = 0; k < wave.length; k++) {
-      var ei = wave[k];
-      touchCell(ei, stamp, ownerArr, dotsArr);
-      var own_ = ownerArr[ei];
-      var nbrs = neighborLists[ei];
-      dotsArr[ei] -= nbrs.length;
-      if (dotsArr[ei] <= 0) { dotsArr[ei] = 0; ownerArr[ei] = -1; }
-      for (var j = 0; j < nbrs.length; j++) {
-        var ni = nbrs[j];
-        touchCell(ni, stamp, ownerArr, dotsArr);
-        ownerArr[ni] = own_;
-        dotsArr[ni]++;
-        if (dotsArr[ni] >= 4 && searchWaveStamp[ni] !== gen) {
-          searchWaveStamp[ni] = gen;
-          nextWave.push(ni);
-        }
-      }
-    }
-    var tmp = searchWaveBuf; searchWaveBuf = searchNextWaveBuf; searchNextWaveBuf = tmp;
-    wave = searchWaveBuf; nextWave = searchNextWaveBuf;
-  }
-  searchAppliedResult.ok = true; searchAppliedResult.mark = mark;
-  return searchAppliedResult;
-}
-function undoMoveT(ownerArr, dotsArr, mark) {
-  for (var i = searchSnapIdx.length - 1; i >= mark; i--) {
-    ownerArr[searchSnapIdx[i]] = searchSnapOwner[i];
-    dotsArr[searchSnapIdx[i]] = searchSnapDots[i];
-  }
-  searchSnapIdx.length = mark;
-  searchSnapOwner.length = mark;
-  searchSnapDots.length = mark;
-}
-
-// ---- Transposition table: caches the result of a (board, mover) the search
-// has already fully worked out, so if a *different* move order reaches the
-// same physical position, the search reuses that answer instead of
-// re-exploring the whole subtree again. Positions are identified by a
-// Zobrist hash: a running XOR of random numbers, one per (cell, cell-state),
-// so any move's effect on the hash can be updated incrementally from just the
-// cells it touched, without rescanning the board. Two independent 32-bit
-// hashes are combined (effectively ~64 bits) specifically because a single
-// 32-bit hash starts colliding once you've stored more than a few tens of
-// thousands of entries (birthday-paradox territory) — and a search like this
-// can visit tens of millions of nodes, where a 32-bit hash would silently
-// produce wrong answers on a regular basis.
-var zobristCache = {};
-function getZobrist(size, numPlayers) {
-  var key = size + '_' + numPlayers;
-  if (zobristCache[key]) return zobristCache[key];
-  var n = size * size, statesPerCell = 1 + numPlayers * 4; // unowned, or (owner,dots 0-3)
-  var z1 = new Array(n), z2 = new Array(n);
-  for (var idx = 0; idx < n; idx++) {
-    z1[idx] = new Int32Array(statesPerCell);
-    z2[idx] = new Int32Array(statesPerCell);
-    for (var s = 0; s < statesPerCell; s++) {
-      z1[idx][s] = (Math.random() * 0x100000000) | 0;
-      z2[idx][s] = (Math.random() * 0x100000000) | 0;
-    }
-  }
-  var table = { z1: z1, z2: z2 };
-  zobristCache[key] = table;
-  return table;
-}
-function stateIndex(owner, dots) {
-  return owner < 0 ? 0 : (1 + owner * 4 + (dots < 3 ? dots : 3));
-}
-// Both hash functions write into these two scratch variables instead of
-// returning a fresh [h1, h2] array — this runs at every single search node,
-// so a returned array there was an allocation-per-node for no reason.
-// Safe because every caller reads scratchHash1/2 into local variables right
-// away, before doing anything that could call either function again.
-var scratchHash1 = 0, scratchHash2 = 0;
-function computeFullHash(ownerArr, dotsArr, zob) {
-  var h1 = 0, h2 = 0;
-  for (var idx = 0; idx < ownerArr.length; idx++) {
-    var s = stateIndex(ownerArr[idx], dotsArr[idx]);
-    h1 ^= zob.z1[idx][s];
-    h2 ^= zob.z2[idx][s];
-  }
-  scratchHash1 = h1 >>> 0; scratchHash2 = h2 >>> 0;
-}
-// Only the cells touched by the just-applied move need their hash
-// contribution updated — everything else on the board is unchanged.
-function hashAfterMove(h1, h2, ownerArr, dotsArr, zob, mark) {
-  for (var i = searchSnapIdx.length - 1; i >= mark; i--) {
-    var idx = searchSnapIdx[i];
-    var oldS = stateIndex(searchSnapOwner[i], searchSnapDots[i]);
-    var newS = stateIndex(ownerArr[idx], dotsArr[idx]);
-    h1 ^= zob.z1[idx][oldS]; h1 ^= zob.z1[idx][newS];
-    h2 ^= zob.z2[idx][oldS]; h2 ^= zob.z2[idx][newS];
-  }
-  scratchHash1 = h1 >>> 0; scratchHash2 = h2 >>> 0;
-}
-var ttTable = null; // Map<h1, Map<h2, entry>> — reset per analysis call (see runNegamaxSearch)
-// A long-running iterative-deepening search (depth climbs to 30, and a
-// single position search can visit tens of millions of nodes) can fill the
-// table faster than any one position needs — every engine's Map has a hard
-// internal capacity, and overflowing it throws "Map maximum size exceeded"
-// and kills the whole analysis. Rather than pausing to rebuild the whole
-// table from scratch once it's full (which would mean periodic cold stalls
-// on a search that's meant to just keep running), this evicts exactly the
-// single oldest entry each time a new one arrives at capacity — a ring
-// buffer of the (h1,h2) keys in insertion order gives O(1) access to
-// "which entry is oldest" without scanning anything, so the table stays
-// permanently bounded and the search never has to stop or go cold.
-var TT_MAX_ENTRIES = 3000000;
-var ttQueueH1 = new Uint32Array(TT_MAX_ENTRIES);
-var ttQueueH2 = new Uint32Array(TT_MAX_ENTRIES);
-var ttEntryCount = 0; // live entries right now, capped at TT_MAX_ENTRIES
-var ttQueuePos = 0;   // ring-buffer write cursor, wraps mod TT_MAX_ENTRIES
-function ttGet(h1, h2) {
-  var inner = ttTable.get(h1);
-  return inner ? inner.get(h2) : undefined;
-}
-function ttSet(h1, h2, entry) {
-  var inner = ttTable.get(h1);
-  if (!inner || !inner.has(h2)) {
-    if (ttEntryCount >= TT_MAX_ENTRIES) {
-      var oh1 = ttQueueH1[ttQueuePos], oh2 = ttQueueH2[ttQueuePos];
-      var oldInner = ttTable.get(oh1);
-      if (oldInner) { oldInner.delete(oh2); if (oldInner.size === 0) ttTable.delete(oh1); }
-    } else {
-      ttEntryCount++;
-    }
-    ttQueueH1[ttQueuePos] = h1;
-    ttQueueH2[ttQueuePos] = h2;
-    ttQueuePos = (ttQueuePos + 1) % TT_MAX_ENTRIES;
-    if (!inner) { inner = new Map(); ttTable.set(h1, inner); }
-  }
-  inner.set(h2, entry);
-}
-var TT_EXACT = 0, TT_LOWER = 1, TT_UPPER = 2;
-
-// The empty-board opening has size*size candidate cells, but a square grid's
-// dihedral symmetry group (4 rotations, each with-or-without a mirror = 8
-// transforms) means most of those cells are equivalent to each other — same
-// resulting position value, just relabeled. This computes one representative
-// cell per orbit, so the opening ply only searches genuinely distinct starts
-// (e.g. 5x5's 25 cells collapse to 6: the 4 corners/edges/center-ish classes
-// a chess player would recognize, not 25 separate branches).
-var canonicalOpeningCache = {};
-function canonicalOpeningIndices(size) {
-  if (canonicalOpeningCache[size]) return canonicalOpeningCache[size];
-  var s = size, list = [];
-  for (var r = 0; r < s; r++) {
-    for (var c = 0; c < s; c++) {
-      var idx = r * s + c;
-      var orbit = [
-        r * s + c,                       // identity
-        c * s + (s - 1 - r),             // rotate 90
-        (s - 1 - r) * s + (s - 1 - c),   // rotate 180
-        (s - 1 - c) * s + r,             // rotate 270
-        r * s + (s - 1 - c),             // mirror columns
-        (s - 1 - r) * s + c,             // mirror rows
-        c * s + r,                       // mirror main diagonal
-        (s - 1 - c) * s + (s - 1 - r)    // mirror anti-diagonal
-      ];
-      var canon = Math.min.apply(null, orbit);
-      if (canon === idx) list.push(idx);
-    }
-  }
-  canonicalOpeningCache[size] = list;
-  return list;
-}
-
-// Genuine minimax (negamax form) with alpha-beta pruning — this is what makes
-// "forced win/loss" a real proof rather than a heuristic guess: every reply at
-// every node within `depth` plies is checked (except branches alpha-beta can
-// safely skip without affecting the root's true value). hintIdx, when given,
-// is last iteration's best move — trying it first at the root gets more
-// alpha-beta cutoffs than the plain heuristic sort alone.
-function negamaxT(ownerArr, dotsArr, size, numPlayers, player, opponent, alpha, beta, depth, placed, neighborLists, radiusLists, hintIdx, h1, h2, zob) {
-  nodesVisited++;
-  if (nodesVisited % 2048 === 0 && Date.now() > searchDeadline) { searchTimedOut = true; }
-  if (searchTimedOut) return { score: evaluateT(ownerArr, dotsArr, size, numPlayers, player, neighborLists), moveIdx: -1, exact: false };
-
-  var placedKey = (placed[0] ? 1 : 0) | (placed[1] ? 2 : 0);
-  var ttHint = -1;
-  var ttEntry = ttGet(h1, h2);
-  if (ttEntry && ttEntry.player === player && ttEntry.placedKey === placedKey) {
-    ttHint = ttEntry.moveIdx;
-    // Only trust the cached SCORE if it was computed with at least as much
-    // remaining search depth as this query needs — a shallower entry's move
-    // is still a great ordering hint, just not a substitute for the real
-    // search. We only use it as a cutoff shortcut when it already resolves
-    // against the caller's actual alpha/beta window, so this can never
-    // narrow the search incorrectly — same guarantee as not having a TT
-    // at all, just faster when it applies.
-    if (ttEntry.depth >= depth) {
-      if (ttEntry.flag === TT_EXACT) return { score: ttEntry.score, moveIdx: ttEntry.moveIdx, exact: true };
-      if (ttEntry.flag === TT_LOWER && ttEntry.score >= beta) return { score: ttEntry.score, moveIdx: ttEntry.moveIdx, exact: true };
-      if (ttEntry.flag === TT_UPPER && ttEntry.score <= alpha) return { score: ttEntry.score, moveIdx: ttEntry.moveIdx, exact: true };
-    }
-  }
-  if (hintIdx == null || hintIdx < 0) hintIdx = ttHint;
-
-  var origAlpha = alpha;
-  var n = size * size;
-  var wantOwned = placed[player];
-  var aliveP = 0, aliveO = 0, own = [];
-  // Single pass covers both the alive-count (for the elimination check below)
-  // and this player's legal-move list, instead of two separate board scans.
-  for (var idx = 0; idx < n; idx++) {
-    var o = ownerArr[idx];
-    if (o === player) { aliveP++; if (wantOwned) own.push(idx); }
-    else if (o === opponent) { aliveO++; }
-    else if (o < 0 && !wantOwned && !isBlockedByRadiusT(ownerArr, radiusLists, idx)) { own.push(idx); }
-  }
-  // A zero alive-count only means "eliminated" for a player who has actually
-  // placed their opening piece at some point along this line — for a player
-  // who simply hasn't placed yet, alive === 0 doesn't mean they've lost.
-  if (placed[opponent] && aliveO === 0) return { score: WIN_SCORE + depth, moveIdx: -1, exact: true };
-  if (placed[player] && aliveP === 0) return { score: -WIN_SCORE - depth, moveIdx: -1, exact: true };
-  if (depth === 0) return { score: evaluateT(ownerArr, dotsArr, size, numPlayers, player, neighborLists), moveIdx: -1, exact: true };
-  if (own.length === 0) return { score: -WIN_SCORE - depth, moveIdx: -1, exact: true };
-
-  // On a completely empty board (the very first move of the whole game —
-  // the only time this can happen, since the board only ever gains pieces)
-  // there's no history constraining the choice, so `own` is just every
-  // cell on the board. Most of those cells are mirror images of each other
-  // under the board's rotational/reflectional symmetry (a square grid has
-  // 8: 4 rotations x reflect-or-not), and a symmetric position is worth an
-  // identical score to its mirror — so searching both is pure waste. It's
-  // the single biggest source of redundant branching in the whole tree
-  // (this ply's factor is the full board size, size*size), so cutting it
-  // to one representative per orbit is what keeps the node count — and the
-  // transposition table it fills — from blowing up on larger boards.
-  if (!wantOwned && aliveP === 0 && aliveO === 0) {
-    own = canonicalOpeningIndices(size);
-  }
-
-  // Move ordering: try the hint move first (if any), then sort the rest by
-  // [priority flag, history score] descending. The priority flag (adjacent
-  // to an opponent's 3-dot cell) is computed once per candidate in a single
-  // pass, never re-checked inside the sort comparator. The history score
-  // (searchHistory) is bumped below whenever a move causes a beta cutoff
-  // anywhere in the tree, weighted by how much depth that cutoff pruned —
-  // trying a move that's cut things off before elsewhere finds this node's
-  // cutoff faster too. Board sizes here are tiny (own.length <= 64), so a
-  // native sort is cheap; it's a real O(n log n) sort now instead of the
-  // O(n) binary-bucket partition, but a much better-ordered tree more than
-  // pays for it by finding alpha-beta cutoffs sooner. None of this changes
-  // what the search proves — alpha-beta is exact regardless of move order —
-  // only how many nodes it has to visit to prove it.
-  var histBase = player * n;
-  for (var i = 0; i < own.length; i++) {
-    var idx = own[i];
-    searchPriorityBuf[idx] = (dotsArr[idx] === 3 && adjacentToOpponentThreeT(ownerArr, dotsArr, neighborLists, idx, player)) ? 1 : 0;
-  }
-  own.sort(function(a, b) {
-    if (a === hintIdx) return -1;
-    if (b === hintIdx) return 1;
-    var pd = searchPriorityBuf[b] - searchPriorityBuf[a];
-    if (pd) return pd;
-    return searchHistory[histBase + b] - searchHistory[histBase + a];
-  });
-
-  var bestScore = -Infinity, bestIdx = own[0], allExact = true;
-  for (var i = 0; i < own.length; i++) {
-    var idx = own[i];
-    var applied = applyMoveUndoableT(ownerArr, dotsArr, size, numPlayers, neighborLists, player, idx);
-    // Capture .ok/.mark into locals immediately — applied is a reused scratch
-    // object (see its declaration) that recursion below will overwrite.
-    var appliedOk = applied.ok, appliedMark = applied.mark;
-    if (!appliedOk) { undoMoveT(ownerArr, dotsArr, appliedMark); continue; }
-    // placed[] is only ever set to true, never back to false, so if the
-    // mover already had it set we can reuse the same array (no allocation);
-    // only the very first placement for a player needs a fresh copy.
-    var nextPlaced = placed[player] ? placed : (player === 0 ? [true, placed[1]] : [placed[0], true]);
-    hashAfterMove(h1, h2, ownerArr, dotsArr, zob, appliedMark);
-    var childH1 = scratchHash1, childH2 = scratchHash2;
-    var result = negamaxT(ownerArr, dotsArr, size, numPlayers, opponent, player, -beta, -alpha, depth - 1, nextPlaced, neighborLists, radiusLists, -1, childH1, childH2, zob);
-    undoMoveT(ownerArr, dotsArr, appliedMark);
-    var score = -result.score;
-    if (!result.exact) allExact = false;
-    if (score > bestScore) { bestScore = score; bestIdx = idx; }
-    if (score > alpha) alpha = score;
-    if (alpha >= beta) {
-      // History heuristic: this move was good enough that the opponent
-      // won't allow this branch (a beta cutoff) — remember it, weighted by
-      // how much depth got pruned, so move ordering at OTHER nodes tries it
-      // sooner too. Doesn't affect the result (alpha-beta stays exact
-      // regardless of order), only how fast future nodes find their cutoffs.
-      searchHistory[histBase + idx] += depth * depth;
-      break;
-    }
-    if (searchTimedOut) break;
-  }
-  if (bestScore === -Infinity) bestScore = evaluateT(ownerArr, dotsArr, size, numPlayers, player, neighborLists);
-  var exact = allExact && !searchTimedOut;
-  if (exact) {
-    // Only cache genuinely-completed results — a timed-out subtree's value
-    // is just a heuristic guess and would poison future lookups if reused.
-    var flag = bestScore <= origAlpha ? TT_UPPER : (bestScore >= beta ? TT_LOWER : TT_EXACT);
-    ttSet(h1, h2, { depth: depth, score: bestScore, flag: flag, moveIdx: bestIdx, player: player, placedKey: placedKey });
-  }
-  return { score: bestScore, moveIdx: bestIdx, exact: exact };
-}
-// Top-level entry point: converts the object-grid board once, runs the fast
-// typed-array search, converts the winning index back to [row, col].
-function runNegamaxSearch(b, size, numPlayers, player, opponent, depth, placed, hintMove) {
-  var typed = boardToTyped(b, size);
-  var neighborLists = getNeighborLists(size);
-  var radiusLists = getRadiusLists(size);
-  ensureSearchBuffers(size * size);
-  searchSnapIdx.length = 0; searchSnapOwner.length = 0; searchSnapDots.length = 0;
-  var zob = getZobrist(size, numPlayers);
-  computeFullHash(typed.owner, typed.dots, zob);
-  var rootH1 = scratchHash1, rootH2 = scratchHash2;
-  var hintIdx = hintMove ? (hintMove[0] * size + hintMove[1]) : -1;
-  var result = negamaxT(typed.owner, typed.dots, size, numPlayers, player, opponent, -Infinity, Infinity, depth, placed, neighborLists, radiusLists, hintIdx, rootH1, rootH2, zob);
-  var move = result.moveIdx >= 0 ? [Math.floor(result.moveIdx / size), result.moveIdx % size] : null;
-  return { score: result.score, move: move, exact: result.exact };
-}
-
-// Opening-placement legality — identical rule to the live game: 2 squares away
-// cardinally, 1 square away diagonally, from any already-placed cell.
+// Opening-placement legality: 2 squares away cardinally, 1 square away
+// diagonally, from any already-placed cell.
 function isBlockedByRadius(b, size, r, c) {
   for (var dr = -2; dr <= 2; dr++) {
     for (var dc = -2; dc <= 2; dc++) {
@@ -848,6 +279,336 @@ function isBlockedByRadius(b, size, r, c) {
     }
   }
   return false;
+}
+
+var WIN_SCORE = 1000000;
+var MATE_BOUND = WIN_SCORE - 10000;
+
+// ======== SEARCH ENGINE ========
+// The whole engine lives in this one function so it can run inside a Web
+// Worker (built from this function's source text). The board UI never waits
+// on the search; the worker searches continuously and posts every completed
+// depth back to the page. If Workers aren't available, the page runs the same
+// function on the main thread in short time slices instead.
+//
+// Speed notes:
+//  - Board is two flat typed arrays, mutated in place with an undo log; no
+//    allocation anywhere inside the search.
+//  - Transposition table is a fixed-size set of typed arrays (two-slot
+//    buckets: depth-preferred + always-replace), keyed by a 64-bit Zobrist
+//    hash that includes side to move and the opening-placement state. It is
+//    kept across positions, so playing the engine's suggested move starts the
+//    next search from everything already learned.
+//  - Win/loss scores are stored as distance-to-win from the current node, so
+//    cached results stay valid whichever position the search starts from.
+//  - Cascades stop the instant the opponent's last cell is captured: the game
+//    is over and nothing after it can change the result. Late-game moves that
+//    would otherwise churn through a 20,000-round never-settling cascade now
+//    cost a few rounds.
+//  - Principal-variation search (null windows after the first move), history
+//    heuristic, and at deeper nodes moves are ordered by a one-move lookahead
+//    (static eval after the move), which also spots immediate wins.
+function engineMain(self, sliceMs) {
+  var WIN = 1000000, MATE_BOUND = WIN - 10000, INF = 1e9;
+  var CASCADE_CAP = 20000, MAX_PLY = 256;
+  var S = 0, N = 0;
+  var NB = null, NBC = null, RAD = null, RADC = null, CANON = null;
+  var owner = null, dots = null;
+  var cnt = new Int32Array(2);
+  var H1 = 0, H2 = 0;
+  var Z1 = null, Z2 = null, SIDE1 = [0x2545f491, 0x6b3a1c07], SIDE2 = [0x1d872b41, 0x4f1bbcdc];
+  var PK1 = new Int32Array(4), PK2 = new Int32Array(4);
+
+  // undo log (each cell logged at most once per move via stamps)
+  var LOG = 1 << 16;
+  var logIdx = new Int32Array(LOG), logOwn = new Int8Array(LOG), logDots = new Uint8Array(LOG), logTop = 0;
+  var stampArr = null, stampGen = 0, candStamp = null, candGen = 0;
+  var wave = null, cand = null;
+
+  // per-ply move buffers
+  var moveBuf = null, keyBuf = null, bestAtPly = new Int32Array(MAX_PLY);
+  var hist = null;
+
+  // transposition table
+  var TT_BITS = 21, TT_SIZE = 1 << TT_BITS, TT_MASK = TT_SIZE - 1;
+  var ttK1 = new Int32Array(TT_SIZE), ttK2 = new Int32Array(TT_SIZE);
+  var ttScore = new Float32Array(TT_SIZE), ttDepth = new Int16Array(TT_SIZE).fill(-1);
+  var ttFlag = new Int8Array(TT_SIZE), ttMove = new Int8Array(TT_SIZE);
+  var EXACT = 0, LOWER = 1, UPPER = 2;
+
+  var nodes = 0, deadline = 0, timedOut = false;
+
+  function rnd() { return (Math.random() * 0x100000000) | 0; }
+
+  function setup(size) {
+    if (S === size) return;
+    S = size; N = size * size;
+    NB = new Int32Array(N * 4); NBC = new Int32Array(N);
+    RAD = new Int32Array(N * 24); RADC = new Int32Array(N);
+    for (var r = 0; r < S; r++) for (var c = 0; c < S; c++) {
+      var i = r * S + c, k = 0;
+      if (r > 0) NB[i * 4 + k++] = i - S;
+      if (r < S - 1) NB[i * 4 + k++] = i + S;
+      if (c > 0) NB[i * 4 + k++] = i - 1;
+      if (c < S - 1) NB[i * 4 + k++] = i + 1;
+      NBC[i] = k;
+      var m = 0;
+      for (var dr = -2; dr <= 2; dr++) for (var dc = -2; dc <= 2; dc++) {
+        if (!dr && !dc) continue;
+        var nr = r + dr, nc = c + dc;
+        if (nr < 0 || nr >= S || nc < 0 || nc >= S) continue;
+        var card = (dr === 0 || dc === 0);
+        if ((card && Math.abs(dr) + Math.abs(dc) <= 2) || (!card && Math.abs(dr) <= 1 && Math.abs(dc) <= 1)) RAD[i * 24 + m++] = nr * S + nc;
+      }
+      RADC[i] = m;
+    }
+    // one representative per symmetry orbit, for the empty-board first move
+    CANON = [];
+    for (var r2 = 0; r2 < S; r2++) for (var c2 = 0; c2 < S; c2++) {
+      var s = S, idx = r2 * s + c2;
+      var orbit = [idx, c2 * s + (s - 1 - r2), (s - 1 - r2) * s + (s - 1 - c2), (s - 1 - c2) * s + r2,
+                   r2 * s + (s - 1 - c2), (s - 1 - r2) * s + c2, c2 * s + r2, (s - 1 - c2) * s + (s - 1 - r2)];
+      if (Math.min.apply(null, orbit) === idx) CANON.push(idx);
+    }
+    Z1 = new Int32Array(N * 9); Z2 = new Int32Array(N * 9);
+    for (var j = 0; j < N * 9; j++) { Z1[j] = rnd(); Z2[j] = rnd(); }
+    for (var e = 0; e < N; e++) { Z1[e * 9] = 0; Z2[e * 9] = 0; } // empty cell contributes nothing
+    for (var pk = 0; pk < 4; pk++) { PK1[pk] = rnd(); PK2[pk] = rnd(); }
+    owner = new Int8Array(N); dots = new Uint8Array(N);
+    stampArr = new Int32Array(N); candStamp = new Int32Array(N);
+    wave = new Int32Array(N); cand = new Int32Array(N * 5);
+    moveBuf = new Int32Array(MAX_PLY * N); keyBuf = new Float64Array(MAX_PLY * N);
+    hist = new Float64Array(2 * N);
+    ttDepth.fill(-1); // new board size: old entries are meaningless
+  }
+
+  function st(i) { var o = owner[i]; return o < 0 ? 0 : 1 + o * 4 + (dots[i] < 3 ? dots[i] : 3); }
+
+  function loadBoard(o, d) {
+    cnt[0] = 0; cnt[1] = 0; H1 = 0; H2 = 0;
+    for (var i = 0; i < N; i++) {
+      owner[i] = o[i]; dots[i] = d[i];
+      if (owner[i] >= 0) cnt[owner[i]]++;
+      var s = st(i); H1 ^= Z1[i * 9 + s]; H2 ^= Z2[i * 9 + s];
+    }
+    logTop = 0;
+  }
+
+  function touch(i) {
+    if (stampArr[i] !== stampGen) {
+      stampArr[i] = stampGen;
+      logIdx[logTop] = i; logOwn[logTop] = owner[i]; logDots[logTop] = dots[i]; logTop++;
+    }
+  }
+  function setOwner(i, o) {
+    var old = owner[i];
+    if (old !== o) { if (old >= 0) cnt[old]--; if (o >= 0) cnt[o]++; owner[i] = o; }
+  }
+
+  // Applies a move plus its cascade. Returns 0 = illegal (never settles and
+  // nobody is wiped out), 1 = ok, 2 = opponent wiped out (mover wins).
+  // Same result as the full-board rescan rule: each round explodes every
+  // 4+ cell in index order; only cells touched in a round can be 4+ in the next.
+  function apply(p, idx) {
+    stampGen++;
+    var q = 1 - p, mark = logTop, res = 1;
+    touch(idx);
+    if (owner[idx] < 0) { setOwner(idx, p); dots[idx] = 3; } else dots[idx]++;
+    if (dots[idx] >= 4) {
+      var wn = 1, rounds = 0;
+      wave[0] = idx;
+      while (wn > 0) {
+        if (++rounds > CASCADE_CAP) { res = cnt[q] === 0 ? 2 : 0; break; }
+        for (var a = 1; a < wn; a++) { var v = wave[a], b = a - 1; while (b >= 0 && wave[b] > v) { wave[b + 1] = wave[b]; b--; } wave[b + 1] = v; }
+        var cn = 0;
+        for (var k = 0; k < wn; k++) {
+          var e = wave[k]; touch(e);
+          var oe = owner[e], c = NBC[e], dd = dots[e] - c;
+          if (dd <= 0) { dots[e] = 0; setOwner(e, -1); } else dots[e] = dd;
+          cand[cn++] = e;
+          for (var j = 0; j < c; j++) {
+            var nq = NB[e * 4 + j]; touch(nq);
+            setOwner(nq, oe); dots[nq]++;
+            cand[cn++] = nq;
+          }
+        }
+        if (cnt[q] === 0) { res = 2; break; }
+        candGen++; wn = 0;
+        for (var t = 0; t < cn; t++) { var x = cand[t]; if (candStamp[x] !== candGen) { candStamp[x] = candGen; if (dots[x] >= 4) wave[wn++] = x; } }
+      }
+    }
+    // incremental hash update over touched cells
+    for (var u = mark; u < logTop; u++) {
+      var ci = logIdx[u], oo = logOwn[u], od = logDots[u];
+      var os = oo < 0 ? 0 : 1 + oo * 4 + (od < 3 ? od : 3), ns = st(ci);
+      H1 ^= Z1[ci * 9 + os] ^ Z1[ci * 9 + ns];
+      H2 ^= Z2[ci * 9 + os] ^ Z2[ci * 9 + ns];
+    }
+    return res;
+  }
+  function undo(mark, h1, h2) {
+    while (logTop > mark) {
+      logTop--;
+      var i = logIdx[logTop];
+      setOwner(i, logOwn[logTop]); dots[i] = logDots[logTop];
+    }
+    H1 = h1; H2 = h2;
+  }
+
+  function adjOppThree(i, p) {
+    var base = i * 4, c = NBC[i];
+    for (var j = 0; j < c; j++) { var n = NB[base + j]; if (owner[n] >= 0 && owner[n] !== p && dots[n] === 3) return true; }
+    return false;
+  }
+  // Same evaluation as before: dots + half-weight cells + capture/threat terms.
+  function evaluate(p) {
+    var myDots = 0, myCells = 0, oppDots = 0, oppCells = 0, cap = 0, thr = 0;
+    for (var i = 0; i < N; i++) {
+      var o = owner[i];
+      if (o < 0) continue;
+      if (o === p) {
+        var d = dots[i]; myDots += d; myCells++;
+        if (d === 3) { if (adjOppThree(i, p)) cap += 2; }
+        else if (d === 2) { if (adjOppThree(i, p)) thr -= 1.5; }
+      } else { oppDots += dots[i]; oppCells++; }
+    }
+    return (myDots - oppDots) + (myCells - oppCells) * 0.5 + cap + thr;
+  }
+  function blocked(i) {
+    var base = i * 24, c = RADC[i];
+    for (var j = 0; j < c; j++) if (owner[RAD[base + j]] >= 0) return true;
+    return false;
+  }
+
+  function ttProbeSlot(k1, k2) {
+    var s = k1 & TT_MASK & ~1;
+    if (ttDepth[s] >= 0 && ttK1[s] === k1 && ttK2[s] === k2) return s;
+    s++;
+    if (ttDepth[s] >= 0 && ttK1[s] === k1 && ttK2[s] === k2) return s;
+    return -1;
+  }
+  function ttStore(k1, k2, depth, score, flag, move) {
+    var s = k1 & TT_MASK & ~1;
+    if (!(ttDepth[s] < 0 || (ttK1[s] === k1 && ttK2[s] === k2) || depth >= ttDepth[s])) s++;
+    ttK1[s] = k1; ttK2[s] = k2; ttDepth[s] = depth; ttScore[s] = score; ttFlag[s] = flag; ttMove[s] = move;
+  }
+  function toTT(score, ply) { return score >= MATE_BOUND ? score + ply : score <= -MATE_BOUND ? score - ply : score; }
+  function fromTT(score, ply) { return score >= MATE_BOUND ? score - ply : score <= -MATE_BOUND ? score + ply : score; }
+
+  // Negamax alpha-beta (PVS). pk bit0/bit1 = player 0/1 has made their
+  // opening placement. Returns the score for player p; best move in bestAtPly[ply].
+  function negamax(depth, ply, alpha, beta, p, pk) {
+    nodes++;
+    if ((nodes & 1023) === 0 && Date.now() > deadline) timedOut = true;
+    if (timedOut) return 0;
+    var q = 1 - p;
+    var placedP = (pk >> p) & 1, placedQ = (pk >> q) & 1;
+    if (placedQ && cnt[q] === 0) return WIN - ply;
+    if (placedP && cnt[p] === 0) return -(WIN - ply);
+    bestAtPly[ply] = -1;
+    if (depth <= 0 || ply >= MAX_PLY - 1) return evaluate(p);
+
+    var k1 = H1 ^ SIDE1[p] ^ PK1[pk], k2 = H2 ^ SIDE2[p] ^ PK2[pk];
+    var ttMv = -1, slot = ttProbeSlot(k1, k2);
+    if (slot >= 0) {
+      ttMv = ttMove[slot];
+      if (ttDepth[slot] >= depth) {
+        var ts = fromTT(ttScore[slot], ply), tf = ttFlag[slot];
+        if (tf === EXACT || (tf === LOWER && ts >= beta) || (tf === UPPER && ts <= alpha)) { bestAtPly[ply] = ttMv; return ts; }
+      }
+    }
+
+    // generate moves
+    var base = ply * N, nm = 0;
+    if (placedP) { for (var i = 0; i < N; i++) if (owner[i] === p) moveBuf[base + nm++] = i; }
+    else if (cnt[0] === 0 && cnt[1] === 0) { for (var c0 = 0; c0 < CANON.length; c0++) moveBuf[base + nm++] = CANON[c0]; }
+    else { for (var i2 = 0; i2 < N; i2++) if (owner[i2] < 0 && !blocked(i2)) moveBuf[base + nm++] = i2; }
+    if (nm === 0) return -(WIN - ply);
+
+    // order moves
+    var h1 = H1, h2 = H2, hb = p * N, look = depth >= 3;
+    for (var m = 0; m < nm; m++) {
+      var mv = moveBuf[base + m], key;
+      if (mv === ttMv) key = 1e12;
+      else if (look) {
+        var mark = logTop, r = apply(p, mv);
+        if (r === 2) { undo(mark, h1, h2); bestAtPly[ply] = mv; var ws = WIN - ply - 1; if (!timedOut) ttStore(k1, k2, 127, toTT(ws, ply), EXACT, mv); return ws; }
+        key = r === 0 ? -1e12 : evaluate(p) * 1e6 + hist[hb + mv];
+        undo(mark, h1, h2);
+      } else {
+        key = ((dots[mv] === 3 && adjOppThree(mv, p)) ? 1e9 : 0) + hist[hb + mv];
+      }
+      keyBuf[base + m] = key;
+    }
+    for (var a = 1; a < nm; a++) {
+      var vm = moveBuf[base + a], vk = keyBuf[base + a], b = a - 1;
+      while (b >= 0 && keyBuf[base + b] < vk) { moveBuf[base + b + 1] = moveBuf[base + b]; keyBuf[base + b + 1] = keyBuf[base + b]; b--; }
+      moveBuf[base + b + 1] = vm; keyBuf[base + b + 1] = vk;
+    }
+
+    var origAlpha = alpha, best = -INF, bestMv = moveBuf[base], legal = 0;
+    var npk = pk | (1 << p);
+    for (var m2 = 0; m2 < nm; m2++) {
+      var mv2 = moveBuf[base + m2];
+      var mark2 = logTop, res = apply(p, mv2);
+      if (res === 0) { undo(mark2, h1, h2); continue; }
+      var score;
+      if (res === 2) score = WIN - ply - 1;
+      else if (legal === 0) score = -negamax(depth - 1, ply + 1, -beta, -alpha, q, npk);
+      else {
+        score = -negamax(depth - 1, ply + 1, -alpha - 1e-6, -alpha, q, npk);
+        if (score > alpha && score < beta && !timedOut) score = -negamax(depth - 1, ply + 1, -beta, -alpha, q, npk);
+      }
+      legal++;
+      undo(mark2, h1, h2);
+      if (timedOut) return 0;
+      if (score > best) { best = score; bestMv = mv2; }
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) { hist[hb + mv2] += depth * depth; break; }
+    }
+    if (legal === 0) return -(WIN - ply);
+    bestAtPly[ply] = bestMv;
+    var flag = best <= origAlpha ? UPPER : best >= beta ? LOWER : EXACT;
+    ttStore(k1, k2, depth, toTT(best, ply), flag, bestMv);
+    return best;
+  }
+
+  // ---- job loop: iterative deepening in time slices so new positions are
+  // picked up promptly. An unfinished depth simply resumes next slice; the
+  // transposition table remembers every subtree that already completed, so
+  // little work is repeated.
+  var job = null, gen = 0;
+  function startJob(m) {
+    setup(m.size);
+    job = { id: m.id, player: m.player, pk: (m.placed[0] ? 1 : 0) | (m.placed[1] ? 2 : 0),
+            o: Int8Array.from(m.owner), d: Uint8Array.from(m.dots), depth: 1, nodes: 0, t0: Date.now(), maxDepth: m.maxDepth || 200 };
+    for (var i = 0; i < hist.length; i++) hist[i] *= 0.125;
+    var my = ++gen;
+    setTimeout(function() { step(my); }, 0);
+  }
+  function step(my) {
+    var j = job;
+    if (!j || my !== gen) return;
+    loadBoard(j.o, j.d);
+    nodes = 0; timedOut = false; deadline = Date.now() + sliceMs;
+    var score = negamax(j.depth, 0, -INF, INF, j.player, j.pk);
+    j.nodes += nodes;
+    if (!timedOut) {
+      var proven = Math.abs(score) >= MATE_BOUND;
+      var done = proven || j.depth >= j.maxDepth;
+      if (done && job === j) job = null;
+      self.postMessage({ type: 'info', id: j.id, depth: j.depth, score: score, move: bestAtPly[0],
+                         nodes: j.nodes, ms: Date.now() - j.t0, proven: proven, done: done });
+      if (done) return;
+      j.depth++;
+    }
+    setTimeout(function() { step(my); }, 0);
+  }
+  self.onmessage = function(e) {
+    var m = e.data;
+    if (m.type === 'analyze') startJob(m);
+    else if (m.type === 'stop') { job = null; gen++; }
+  };
 }
 
 // ======== NOTATION ========
@@ -956,8 +717,13 @@ function attemptMove(r, c) {
   // like editing a PGN from partway through.
   var player = turnAtView();
   var b = boardAtView();
+  var placedNow = placedAtView();
+  if (placedNow[0] && placedNow[1]) {
+    var aliveNow = simAliveCounts(b, SIZE, NUM_PLAYERS);
+    if (aliveNow[0] === 0 || aliveNow[1] === 0) return; // game over
+  }
 
-  if (placedCount[player] === 0) {
+  if (!placedNow[player]) {
     // this player's opening placement
     if (b[r][c].owner >= 0 || isBlockedByRadius(b, SIZE, r, c)) return; // illegal
   } else {
@@ -972,7 +738,8 @@ function attemptMove(r, c) {
   boardSnapshots = boardSnapshots.slice(0, viewIndex);
   moveHistory.push({ player: player, row: r, col: c, notation: toAlgebraic(r, c, SIZE) });
   boardSnapshots.push(newBoard);
-  if (placedCount[player] === 0) placedCount[player] = 1;
+  placedCount = [0, 0];
+  for (var i = 0; i < moveHistory.length; i++) placedCount[moveHistory[i].player] = 1;
   viewIndex = moveHistory.length;
   evalHistory = evalHistory.slice(0, viewIndex - 1);
 
@@ -1043,43 +810,51 @@ function updateStatus() {
     status.textContent = 'Game over';
     return;
   }
-  var label = placedCount[player] === 0 ? ' (placing opening cell)' : '';
+  var label = !placedAtView()[player] ? ' (placing opening cell)' : '';
   badge.innerHTML = '<span class="to-move-dot" style="background:' + palette[player] + '"></span> Player ' + (player+1) + ' to move' + label;
   status.textContent = viewIndex < moveHistory.length ? 'Reviewing move ' + viewIndex + ' of ' + moveHistory.length : '';
 }
 
-// ======== CONTINUOUS ANALYSIS (keeps calculating while the position sits still) ========
+// ======== CONTINUOUS ANALYSIS (runs in a background worker) ========
+var engine = null;
+function makeEngine() {
+  var src = '(' + engineMain.toString() + ')(self, 250);';
+  try {
+    var url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    var w = new Worker(url);
+    w.onmessage = function(e) { onEngineMessage(e.data); };
+    w.onerror = function() { engine = makeMainThreadEngine(); kickAnalysis(); };
+    return w;
+  } catch (err) {
+    return makeMainThreadEngine();
+  }
+}
+// Fallback when Web Workers are unavailable: same engine on the main thread,
+// in short slices so the page stays responsive.
+function makeMainThreadEngine() {
+  var fake = { onmessage: null, postMessage: function(m) { setTimeout(function() { onEngineMessage(m); }, 0); } };
+  engineMain(fake, 40);
+  return { postMessage: function(m) { fake.onmessage({ data: m }); } };
+}
+
 function togglePause() {
   paused = !paused;
   document.getElementById('pause-btn').textContent = paused ? 'Resume engine' : 'Pause engine';
-  if (paused) { document.getElementById('engine-status').textContent = 'paused'; }
+  if (paused) { engine.postMessage({ type: 'stop' }); document.getElementById('engine-status').textContent = 'paused'; }
   else kickAnalysis();
 }
 
 function kickAnalysis() {
   var myToken = ++analysisToken;
   lastAnalysis = null;
-  ttTable = new Map(); // fresh transposition table for this position — kept
-                        // across the iterative-deepening depth increases
-                        // below, since that's where its reuse pays off, but
-                        // reset here so stale entries from a previous
-                        // position never leak into a new one.
-  if (searchHistory) searchHistory.fill(0); // same reasoning as ttTable above,
-                        // applied to the move-ordering history heuristic —
-                        // it's cheap to allocate lazily so it may not exist
-                        // yet on the very first analysis of a session
-  ttEntryCount = 0;
-  ttQueuePos = 0;
   document.getElementById('engine-verdict').innerHTML = '';
   var b = boardAtView();
   var alive = simAliveCounts(b, SIZE, NUM_PLAYERS);
   clearBestHint();
-  var bothPlaced = placedCount[0] > 0 && placedCount[1] > 0;
-  // A zero alive-count only means "eliminated" once both players have made
-  // their opening placement — before that, a count of 0 just means that
-  // player hasn't placed their first piece yet, not that they've lost.
-  var gameOver = bothPlaced && (alive[0] === 0 || alive[1] === 0);
+  var placedFlags = placedAtView();
+  var gameOver = placedFlags[0] && placedFlags[1] && (alive[0] === 0 || alive[1] === 0);
   if (gameOver) {
+    engine.postMessage({ type: 'stop' });
     document.getElementById('engine-score').textContent = '—';
     document.getElementById('engine-depth').textContent = '';
     document.getElementById('engine-best').textContent = 'Game over.';
@@ -1087,51 +862,43 @@ function kickAnalysis() {
     setEvalBar(0);
     return;
   }
-  if (paused) { document.getElementById('engine-status').textContent = 'paused'; return; }
-  // Search covers the opening placements too now, not just post-opening play —
-  // placedFlags tells negamax which players (if any) still need to place.
-  var placedFlags = [placedCount[0] > 0, placedCount[1] > 0];
-  runAnalysisStep(myToken, b, turnAtView(), 1 - turnAtView(), 1, undefined, placedFlags, null);
+  if (paused) { engine.postMessage({ type: 'stop' }); document.getElementById('engine-status').textContent = 'paused'; return; }
+  var ownerArr = [], dotsArr = [];
+  for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) { ownerArr.push(b[r][c].owner); dotsArr.push(b[r][c].dots); }
+  document.getElementById('engine-status').textContent = 'calculating…';
+  engine.postMessage({ type: 'analyze', id: myToken, size: SIZE, owner: ownerArr, dots: dotsArr,
+                       player: turnAtView(), placed: placedFlags });
+}
+// Which players have made their opening placement as of the displayed move.
+function placedAtView() {
+  var f = [false, false];
+  for (var i = 0; i < viewIndex && i < moveHistory.length; i++) f[moveHistory[i].player] = true;
+  return f;
 }
 
-function runAnalysisStep(myToken, b, player, opponent, depth, budgetMs, placedFlags, hintMove) {
-  if (myToken !== analysisToken) return;
-  if (depth > 30) return;
-  budgetMs = budgetMs || 350;
-  searchDeadline = Date.now() + budgetMs;
-  searchTimedOut = false;
-  nodesVisited = 0;
-  var result = runNegamaxSearch(b, SIZE, NUM_PLAYERS, player, opponent, depth, placedFlags, hintMove);
-  if (myToken !== analysisToken) return;
-  result.depth = depth;
-  result.nodes = nodesVisited;
-  var proven = Math.abs(result.score) >= WIN_SCORE;
-  if (result.exact) {
-    // This depth genuinely completed — show it and move on to the next depth
-    // with a fresh, small time slice. Pass this depth's best move along as a
-    // search hint for the next depth — trying the likely-best move first
-    // gets more alpha-beta cutoffs than the plain heuristic sort alone.
-    applyAnalysisResult(result, player);
-    if (proven) { document.getElementById('engine-status').textContent = 'proven at depth ' + depth; return; }
-    document.getElementById('engine-status').textContent = 'still calculating…';
-    setTimeout(function() { runAnalysisStep(myToken, b, player, opponent, depth + 1, 350, placedFlags, result.move); }, 15);
-  } else {
-    // This depth didn't finish in time. Retrying with the SAME small budget
-    // would just repeat the same partial work forever without ever
-    // completing — so each retry of the same depth gets a bigger budget
-    // instead (350ms, 700ms, 1400ms... capped), still yielding to the UI
-    // between attempts via setTimeout so the tab never locks up entirely.
-    document.getElementById('engine-status').textContent = 'still calculating (depth ' + depth + ')…';
-    var nextBudget = Math.min(budgetMs * 2, 6000);
-    setTimeout(function() { runAnalysisStep(myToken, b, player, opponent, depth, nextBudget, placedFlags, hintMove); }, 15);
-  }
+function onEngineMessage(m) {
+  if (m.type !== 'info' || m.id !== analysisToken) return;
+  var player = turnAtView();
+  var result = { score: m.score, depth: m.depth, nodes: m.nodes, ms: m.ms,
+                 move: m.move >= 0 ? [Math.floor(m.move / SIZE), m.move % SIZE] : null };
+  applyAnalysisResult(result, player);
+  var nps = m.ms > 0 ? Math.round(m.nodes / m.ms * 1000) : 0;
+  var status = document.getElementById('engine-status');
+  if (m.proven) status.textContent = 'proven at depth ' + m.depth + ' · ' + (m.ms / 1000).toFixed(1) + 's';
+  else if (m.done) status.textContent = 'search finished at depth ' + m.depth;
+  else if (m.ms < 200) status.textContent = 'still calculating…';
+  else status.textContent = 'still calculating… ' + (nps / 1000).toFixed(0) + 'k nodes/s · ' + (m.ms / 1000).toFixed(1) + 's';
 }
 
+function winPlies(score) { return WIN_SCORE - Math.abs(score); }
 function applyAnalysisResult(result, player) {
   lastAnalysis = result;
   var scoreForP0 = player === 0 ? result.score : -result.score;
-  var displayScore = Math.abs(result.score) >= WIN_SCORE
-    ? (result.score > 0 ? '#' : '-#')
+  var proven = Math.abs(result.score) >= MATE_BOUND;
+  // "#N" = the side to move wins with its Nth move from here; "-#N" = loses
+  // to the opponent's Nth move.
+  var displayScore = proven
+    ? (result.score > 0 ? '#' : '-#') + Math.ceil(winPlies(result.score) / 2)
     : (result.score >= 0 ? '+' : '') + result.score.toFixed(1);
   document.getElementById('engine-score').textContent = displayScore;
   document.getElementById('engine-depth').textContent = 'depth ' + result.depth + ' · ' + result.nodes.toLocaleString() + ' nodes';
@@ -1142,9 +909,9 @@ function applyAnalysisResult(result, player) {
     if (el) { el.classList.add('best-move-hint'); }
   }
   var verdict = document.getElementById('engine-verdict');
-  if (result.score >= WIN_SCORE) {
-    verdict.innerHTML = '<div class="verdict win">🏆 Proven forced win for Player ' + (player+1) + '.</div>';
-  } else if (result.score <= -WIN_SCORE) {
+  if (proven && result.score > 0) {
+    verdict.innerHTML = '<div class="verdict win">🏆 Proven forced win for Player ' + (player+1) + ' (in ' + Math.ceil(winPlies(result.score) / 2) + ' of their moves).</div>';
+  } else if (proven) {
     verdict.innerHTML = '<div class="verdict loss">⚠️ Proven forced loss for Player ' + (player+1) + ' — no move here avoids it.</div>';
   } else {
     verdict.innerHTML = '';
@@ -1168,7 +935,7 @@ function setEvalBar(scoreForP0) {
   document.getElementById('eval-fill-p0').style.height = pct + '%';
   document.getElementById('eval-fill-p1').style.height = (100 - pct) + '%';
   var label = document.getElementById('eval-bar-label');
-  if (Math.abs(scoreForP0) >= WIN_SCORE) {
+  if (Math.abs(scoreForP0) >= MATE_BOUND) {
     label.textContent = scoreForP0 > 0 ? '1-0' : '0-1';
   } else {
     label.textContent = (scoreForP0 >= 0 ? '+' : '') + scoreForP0.toFixed(1);
@@ -1202,6 +969,7 @@ function renderGraph() {
   svg.appendChild(poly);
 }
 
+engine = makeEngine();
 newGame();
 </script>
 </body>
