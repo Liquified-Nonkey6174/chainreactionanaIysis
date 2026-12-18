@@ -85,6 +85,16 @@
   .verdict { font-size: 12px; font-weight: 700; padding: 7px 9px; border-radius: 7px; margin-top: 6px; }
   .verdict.win { background: rgba(129,182,76,0.15); color: var(--win); }
   .verdict.loss { background: rgba(232,96,76,0.15); color: var(--loss); }
+  .solver-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .solver-status { font-size: 11px; color: var(--text-dim); font-family: monospace; }
+  .solver-note { font-size: 11px; color: var(--text-dim); margin-top: 6px; line-height: 1.4; }
+  .cell.solve-win::before, .cell.solve-loss::before {
+    position: absolute; top: 2px; right: 4px; font-size: 11px; font-weight: 800; pointer-events: none;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  }
+  .cell.solve-win::before { content: '✓'; color: #b6f07c; }
+  .cell.solve-loss::before { content: '✕'; color: #ff8a78; }
+  .cell.solve-win { box-shadow: inset 0 0 0 2px #81b64c !important; }
 
   .move-list { max-height: 300px; overflow-y: auto; }
   .move-row { display: grid; grid-template-columns: 28px 1fr 1fr; gap: 6px; font-size: 12.5px; padding: 3px 4px; border-radius: 5px; font-family: monospace; }
@@ -131,6 +141,7 @@
     <button class="btn primary" onclick="newGame()">New game</button>
     <button class="btn" onclick="undoMove()">Undo</button>
     <button class="btn" id="pause-btn" onclick="togglePause()">Pause engine</button>
+    <button class="btn" id="solve-btn" onclick="startSolve()">Solve</button>
     <span class="status-line" id="status-line" style="padding:0;"></span>
   </div>
 
@@ -168,6 +179,18 @@
         <div class="engine-best" id="engine-best"></div>
         <div class="engine-status" id="engine-status">idle</div>
         <div id="engine-verdict"></div>
+      </div>
+
+      <div class="panel" id="solver-panel" style="display:none;">
+        <h2>Exact solve</h2>
+        <div class="solver-row">
+          <span class="solver-status" id="solver-status"></span>
+          <button class="btn" id="solver-cancel" onclick="cancelSolve(); setSolverStatus('Cancelled.');">Cancel</button>
+        </div>
+        <div id="solver-verdict"></div>
+        <div class="solver-note" id="solver-note">Searches every line to the end of the game, so the answer is exact,
+          not an estimate. ✓ marks a move that wins by force; ✕ marks a move that loses against best play.
+          Small boards and late positions solve quickly. Openings on 5×5 and up may never finish; cancel anytime.</div>
       </div>
 
       <div class="panel">
@@ -573,6 +596,149 @@ function engineMain(self, sliceMs) {
     return best;
   }
 
+  // ---- exact solver: plain win/loss search to the very end of the game.
+  // No depth limit and no evaluation guesses: a position is a win if some
+  // move leads to a position that is a loss for the opponent. Results are
+  // cached by the exact board (not a hash), stored relative to the side to
+  // move, so a cached answer is always correct. Moves are tried best-first
+  // (static eval after the move), which is what keeps this tractable.
+  var sW = 0, sMask = 0, sKeys = null, sVal = null, sKeyStack = null, sMoves = null, sOrd = null;
+  var sNodes = 0, sT0 = 0, sLastPost = 0, sId = 0, sSize = 0;
+  function solveSetup() {
+    if (sSize === S && sKeys) return; // keep cache across solves of the same size
+    sSize = S; sW = Math.ceil(N / 10);
+    var bits = N <= 16 ? 23 : 22;
+    sMask = (1 << bits) - 1;
+    sKeys = new Int32Array((1 << bits) * sW); sVal = new Uint8Array(1 << bits);
+    sKeyStack = new Int32Array(MAX_PLY * sW);
+    sMoves = new Int32Array(MAX_PLY * N); sOrd = new Float64Array(MAX_PLY * N);
+  }
+  function sHash(ply, p, pk) {
+    var b = ply * sW, q = 1 - p;
+    for (var w = 0; w < sW; w++) sKeyStack[b + w] = 0;
+    for (var i = 0; i < N; i++) {
+      var o = owner[i];
+      if (o < 0) continue;
+      var s = o === p ? dots[i] : 3 + dots[i];
+      sKeyStack[b + ((i / 10) | 0)] |= s << (3 * (i % 10));
+    }
+    sKeyStack[b] |= (((pk >> p) & 1) | (((pk >> q) & 1) << 1)) << 30;
+    var h = 0x811c9dc5;
+    for (var w2 = 0; w2 < sW; w2++) { h = Math.imul(h ^ sKeyStack[b + w2], 0x9E3779B1); h ^= h >>> 15; }
+    return h & sMask;
+  }
+  function sProbe(ply, h) {
+    var b = ply * sW;
+    for (var k = 0; k < 8; k++) {
+      var slot = (h + k) & sMask;
+      if (sVal[slot] === 0) return -1;
+      var base = slot * sW, same = true;
+      for (var w = 0; w < sW; w++) if (sKeys[base + w] !== sKeyStack[b + w]) { same = false; break; }
+      if (same) return sVal[slot] - 1;
+    }
+    return -1;
+  }
+  function sStore(ply, h, win) {
+    var b = ply * sW, slot = h;
+    for (var k = 0; k < 8; k++) { var t = (h + k) & sMask; if (sVal[t] === 0) { slot = t; break; } }
+    var base = slot * sW;
+    for (var w = 0; w < sW; w++) sKeys[base + w] = sKeyStack[b + w];
+    sVal[slot] = win ? 2 : 1;
+  }
+  function orderEval(p) {
+    var q = 1 - p, e = 0;
+    for (var i = 0; i < N; i++) {
+      var o = owner[i];
+      if (o === p) { e += 8 + dots[i]; if (adjOppThree(i, p)) e -= dots[i] === 3 ? 2 : 6; }
+      else if (o === q) e -= 8 + dots[i];
+    }
+    return e;
+  }
+  function genMoves(p, pk, base) {
+    var nm = 0;
+    if ((pk >> p) & 1) { for (var i = 0; i < N; i++) if (owner[i] === p) sMoves[base + nm++] = i; }
+    else if (cnt[0] === 0 && cnt[1] === 0) { for (var c = 0; c < CANON.length; c++) sMoves[base + nm++] = CANON[c]; }
+    else { for (var j = 0; j < N; j++) if (owner[j] < 0 && !blocked(j)) sMoves[base + nm++] = j; }
+    return nm;
+  }
+  function sProgress(extra) {
+    var now = Date.now();
+    self.postMessage({ type: 'solveProgress', id: sId, nodes: sNodes, ms: now - sT0, extra: extra || null });
+    sLastPost = now;
+  }
+  // true if p (to move) can force a win
+  function sWin(p, pk, ply) {
+    sNodes++;
+    if ((sNodes & 0x3FFFF) === 0 && Date.now() - sLastPost > 500) sProgress();
+    if (((pk >> p) & 1) && cnt[p] === 0) return false;
+    var h = sHash(ply, p, pk), t = sProbe(ply, h);
+    if (t >= 0) return t === 1;
+    var q = 1 - p, base = ply * N, nm = genMoves(p, pk, base), h1 = H1, h2 = H2, nl = 0;
+    for (var m = 0; m < nm; m++) {
+      var mv = sMoves[base + m], mark = logTop, r = apply(p, mv);
+      if (r === 2) { undo(mark, h1, h2); sStore(ply, h, true); return true; }
+      var key = r === 0 ? -1e9 : orderEval(p);
+      undo(mark, h1, h2);
+      if (r === 0) continue;
+      sMoves[base + nl] = mv; sOrd[base + nl] = key; nl++;
+    }
+    for (var a = 1; a < nl; a++) {
+      var vm = sMoves[base + a], vk = sOrd[base + a], b = a - 1;
+      while (b >= 0 && sOrd[base + b] < vk) { sMoves[base + b + 1] = sMoves[base + b]; sOrd[base + b + 1] = sOrd[base + b]; b--; }
+      sMoves[base + b + 1] = vm; sOrd[base + b + 1] = vk;
+    }
+    var npk = pk | (1 << p), res = false;
+    for (var k = 0; k < nl; k++) {
+      var mark2 = logTop;
+      apply(p, sMoves[base + k]);
+      var childWins = sWin(q, npk, ply + 1);
+      undo(mark2, h1, h2);
+      if (!childWins) { res = true; break; }
+    }
+    sStore(ply, h, res);
+    return res;
+  }
+  function symT(t, idx) {
+    var r = (idx / S) | 0, c = idx % S, s = S;
+    switch (t) {
+      case 0: return r * s + c; case 1: return c * s + (s - 1 - r); case 2: return (s - 1 - r) * s + (s - 1 - c); case 3: return (s - 1 - c) * s + r;
+      case 4: return r * s + (s - 1 - c); case 5: return (s - 1 - r) * s + c; case 6: return c * s + r; default: return (s - 1 - c) * s + (s - 1 - r);
+    }
+  }
+  // Root: classifies every legal move (win/loss), streaming results. The
+  // overall verdict is posted as soon as it is known (first winning move
+  // found, or all moves shown to lose).
+  function solveRoot(m) {
+    setup(m.size); solveSetup();
+    var pk = (m.placed[0] ? 1 : 0) | (m.placed[1] ? 2 : 0), p = m.player, q = 1 - p;
+    loadBoard(m.owner, m.dots);
+    sId = m.id; sNodes = 0; sT0 = Date.now(); sLastPost = sT0;
+    var emptyBoard = cnt[0] === 0 && cnt[1] === 0;
+    var nm = genMoves(p, pk, 0), list = [];
+    for (var i = 0; i < nm; i++) list.push(sMoves[i]);
+    // try the most promising first so the verdict arrives early
+    var keys = {}, h1 = H1, h2 = H2;
+    for (var j = 0; j < list.length; j++) { var mk = logTop, r0 = apply(p, list[j]); keys[list[j]] = r0 === 2 ? 1e9 : r0 === 0 ? -1e9 : orderEval(p); undo(mk, h1, h2); }
+    list.sort(function(a, b) { return keys[b] - keys[a]; });
+    var results = [], anyWin = false, decided = false, npk = pk | (1 << p);
+    for (var k = 0; k < list.length; k++) {
+      var mv = list[k], mark = logTop, r = apply(p, mv), win;
+      if (r === 0) { undo(mark, h1, h2); continue; }
+      win = r === 2 ? true : !sWin(q, npk, 1);
+      undo(mark, h1, h2);
+      var cells = [mv];
+      if (emptyBoard) for (var t = 1; t < 8; t++) { var im = symT(t, mv); if (cells.indexOf(im) < 0) cells.push(im); }
+      for (var c = 0; c < cells.length; c++) results.push([cells[c], win ? 1 : 0]);
+      if (win) anyWin = true;
+      var verdictNow = !decided && (anyWin || k === list.length - 1);
+      if (verdictNow) decided = true;
+      self.postMessage({ type: 'solveMove', id: sId, results: results, verdict: verdictNow ? anyWin : null,
+                         checked: k + 1, total: list.length, nodes: sNodes, ms: Date.now() - sT0 });
+    }
+    if (!decided) self.postMessage({ type: 'solveMove', id: sId, results: results, verdict: false, checked: list.length, total: list.length, nodes: sNodes, ms: Date.now() - sT0 });
+    self.postMessage({ type: 'solveDone', id: sId, win: anyWin, results: results, nodes: sNodes, ms: Date.now() - sT0 });
+  }
+
   // ---- job loop: iterative deepening in time slices so new positions are
   // picked up promptly. An unfinished depth simply resumes next slice; the
   // transposition table remembers every subtree that already completed, so
@@ -608,6 +774,7 @@ function engineMain(self, sliceMs) {
     var m = e.data;
     if (m.type === 'analyze') startJob(m);
     else if (m.type === 'stop') { job = null; gen++; }
+    else if (m.type === 'solve') solveRoot(m);
   };
 }
 
@@ -709,6 +876,7 @@ function renderBoard() {
       grid.appendChild(el);
     }
   }
+  applySolveMarks();
 }
 
 function attemptMove(r, c) {
@@ -817,8 +985,9 @@ function updateStatus() {
 
 // ======== CONTINUOUS ANALYSIS (runs in a background worker) ========
 var engine = null;
+function engineSource() { return '(' + engineMain.toString() + ')(self, 250);'; }
 function makeEngine() {
-  var src = '(' + engineMain.toString() + ')(self, 250);';
+  var src = engineSource();
   try {
     var url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
     var w = new Worker(url);
@@ -845,6 +1014,7 @@ function togglePause() {
 }
 
 function kickAnalysis() {
+  if (solveKey !== null && solveKey !== positionKey()) clearSolve();
   var myToken = ++analysisToken;
   lastAnalysis = null;
   document.getElementById('engine-verdict').innerHTML = '';
@@ -967,6 +1137,89 @@ function renderGraph() {
   poly.setAttribute('stroke', '#81b64c');
   poly.setAttribute('stroke-width', '2');
   svg.appendChild(poly);
+}
+
+// ======== EXACT SOLVER (its own worker, so it never slows the live engine) ========
+var solver = null, solverBusy = false, solveToken = 0, solveKey = null, solveResults = [];
+function positionKey() {
+  var k = SIZE + ':';
+  for (var i = 0; i < viewIndex; i++) k += moveHistory[i].notation + ',';
+  return k;
+}
+function setSolverStatus(t) { document.getElementById('solver-status').textContent = t; }
+function fmtCount(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(0) + 'k' : String(n); }
+function startSolve() {
+  var panel = document.getElementById('solver-panel');
+  panel.style.display = '';
+  if (typeof Worker === 'undefined') { setSolverStatus('Solving needs Web Workers, which this browser doesn\'t allow here.'); return; }
+  var b = boardAtView(), placed = placedAtView(), alive = simAliveCounts(b, SIZE, NUM_PLAYERS);
+  clearSolve();
+  panel.style.display = '';
+  if (placed[0] && placed[1] && (alive[0] === 0 || alive[1] === 0)) { setSolverStatus('Game over — nothing to solve.'); return; }
+  if (solverBusy && solver) { solver.terminate(); solver = null; }
+  if (!solver) {
+    try {
+      solver = new Worker(URL.createObjectURL(new Blob([engineSource()], { type: 'text/javascript' })));
+      solver.onmessage = function(e) { onSolverMessage(e.data); };
+    } catch (err) { setSolverStatus('Couldn\'t start the solver here (Web Workers blocked).'); return; }
+  }
+  var ownerArr = [], dotsArr = [];
+  for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) { ownerArr.push(b[r][c].owner); dotsArr.push(b[r][c].dots); }
+  solveToken++; solveKey = positionKey(); solverBusy = true;
+  document.getElementById('solver-cancel').style.display = '';
+  setSolverStatus('Solving…');
+  solver.postMessage({ type: 'solve', id: solveToken, size: SIZE, owner: ownerArr, dots: dotsArr, player: turnAtView(), placed: placed });
+}
+// Stops a running solve. The worker is only thrown away if it is mid-solve;
+// an idle solver keeps its cache of solved positions for the next request.
+function cancelSolve() {
+  if (solverBusy && solver) { solver.terminate(); solver = null; }
+  solverBusy = false; solveToken++;
+  document.getElementById('solver-cancel').style.display = 'none';
+}
+function clearSolve() {
+  cancelSolve();
+  solveKey = null; solveResults = [];
+  document.getElementById('solver-verdict').innerHTML = '';
+  setSolverStatus('');
+  document.getElementById('solver-panel').style.display = 'none';
+  applySolveMarks();
+}
+function applySolveMarks() {
+  var cells = document.querySelectorAll('.cell.solve-win, .cell.solve-loss');
+  for (var i = 0; i < cells.length; i++) cells[i].classList.remove('solve-win', 'solve-loss');
+  if (solveKey === null || solveKey !== positionKey()) return;
+  for (var j = 0; j < solveResults.length; j++) {
+    var idx = solveResults[j][0];
+    var el = document.getElementById('gc-' + Math.floor(idx / SIZE) + '-' + (idx % SIZE));
+    if (el) el.classList.add(solveResults[j][1] ? 'solve-win' : 'solve-loss');
+  }
+}
+function onSolverMessage(m) {
+  if (m.id !== solveToken) return;
+  var player = turnAtView() + 1;
+  if (m.type === 'solveProgress') {
+    setSolverStatus('Solving… ' + fmtCount(m.nodes) + ' positions · ' + (m.ms / 1000).toFixed(1) + 's');
+    return;
+  }
+  solveResults = m.results;
+  applySolveMarks();
+  var verdict = document.getElementById('solver-verdict');
+  if (m.type === 'solveMove' && m.verdict !== null) {
+    verdict.innerHTML = m.verdict
+      ? '<div class="verdict win">Solved: Player ' + player + ' (to move) wins with perfect play.</div>'
+      : '<div class="verdict loss">Solved: Player ' + player + ' (to move) loses against perfect play, whatever they do.</div>';
+  }
+  if (m.type === 'solveMove') {
+    setSolverStatus('Checked ' + m.checked + ' of ' + m.total + ' moves · ' + fmtCount(m.nodes) + ' positions · ' + (m.ms / 1000).toFixed(1) + 's');
+  } else if (m.type === 'solveDone') {
+    solverBusy = false;
+    document.getElementById('solver-cancel').style.display = 'none';
+    var wins = [];
+    for (var i = 0; i < m.results.length; i++) if (m.results[i][1]) wins.push(toAlgebraic(Math.floor(m.results[i][0] / SIZE), m.results[i][0] % SIZE, SIZE));
+    setSolverStatus('Done · ' + fmtCount(m.nodes) + ' positions · ' + (m.ms / 1000).toFixed(1) + 's' +
+      (wins.length ? ' · winning moves: ' + wins.sort().join(', ') : ''));
+  }
 }
 
 engine = makeEngine();
