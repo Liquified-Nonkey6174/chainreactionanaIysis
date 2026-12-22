@@ -6,179 +6,257 @@
 <title>Chain Reaction — Engine Analysis</title>
 <style>
   :root {
-    --bg: #302e2b; --panel: #262421; --panel-2: #1e1c1a; --line: #3d3a36; --text: #e8e6e3; --text-dim: #9c9891;
-    --accent: #81b64c; --accent-dark: #5d8a37; --p0: #ef7b7b; --p1: #5b9bd5; --win: #81b64c; --loss: #e8604c;
-    --dot-size: 12px;
+    --bg: #2b2926; --panel: #23211e; --panel-2: #1b1a18; --line: #3a3733; --line-2: #4a4641;
+    --text: #ece9e4; --text-dim: #a19c94; --text-faint: #75706a;
+    --accent: #81b64c; --accent-dark: #5d8a37;
+    --p0: #ec7676; --p0-hi: #f39a9a; --p0-lo: #d65e5e;
+    --p1: #5b9bd5; --p1-hi: #82b6e6; --p1-lo: #4580ba;
+    --win: #8fc95a; --loss: #f07b67; --last: #f2cf5b;
+    --cell-empty: #363330; --dot-size: 12px; --gap: 3px;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    padding: 1.2rem 1rem 3rem;
+    padding: 1.1rem 1rem 3rem; -webkit-tap-highlight-color: transparent;
   }
-  .wrap { max-width: 1100px; margin: 0 auto; }
-  h1 { font-size: 1.15rem; margin: 0 0 0.1rem; }
-  .eyebrow { font-family: monospace; font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--accent); }
-  .sub { color: var(--text-dim); font-size: 12px; margin-bottom: 1.2rem; max-width: 700px; line-height: 1.5; }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
-  .top-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 1rem; }
-  .field { display: flex; align-items: center; gap: 5px; }
-  .field label { font-size: 11px; color: var(--text-dim); font-weight: 600; }
-  .field select, .field input {
-    background: var(--panel); border: 1px solid var(--line); color: var(--text); border-radius: 6px;
-    padding: 5px 7px; font-size: 12px; font-family: inherit;
+  /* header */
+  .head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .eyebrow { font-family: ui-monospace, monospace; font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); }
+  h1 { font-size: 1.3rem; margin: 2px 0 0; letter-spacing: -0.01em; }
+  .sub { color: var(--text-dim); font-size: 12.5px; margin-top: 3px; }
+
+  /* toolbar */
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }
+  .toolbar .spacer { flex: 1; }
+  .seg { display: inline-flex; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
+  .seg button {
+    background: transparent; border: 0; color: var(--text-dim); font: inherit; font-size: 12px; font-weight: 700;
+    padding: 5px 9px; border-radius: 6px; cursor: pointer;
   }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { background: var(--line-2); color: var(--text); }
   .btn {
-    background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px;
-    font-size: 12px; font-weight: 600; cursor: pointer; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px;
+    font: inherit; font-size: 12.5px; font-weight: 650; cursor: pointer; color: var(--text);
+    display: inline-flex; align-items: center; gap: 6px; transition: border-color .12s, background .12s;
   }
-  .btn:hover { border-color: var(--accent); }
-  .btn.primary { background: var(--accent); color: #16210b; border-color: var(--accent); }
+  .btn:hover { border-color: var(--line-2); background: #2b2926; }
+  .btn.primary { background: var(--accent); color: #142009; border-color: var(--accent); }
+  .btn.primary:hover { background: #8fc45a; }
+  .btn.on { border-color: var(--accent); color: var(--accent); }
   .btn:disabled { opacity: 0.35; cursor: default; }
+  .btn:focus-visible, .seg button:focus-visible, .move-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .kbd { font-family: ui-monospace, monospace; font-size: 10.5px; border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--text-dim); }
 
-  .layout { display: flex; gap: 1rem; align-items: flex-start; flex-wrap: wrap; }
+  /* layout */
+  .layout { display: grid; grid-template-columns: auto minmax(300px, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 879px) { .layout { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .panel h2 { font-size: 10.5px; font-weight: 750; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); margin: 0 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .side-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
-  /* EVAL BAR — vertical, chess.com style */
-  .eval-bar-wrap { width: 26px; flex-shrink: 0; }
+  /* players strip */
+  .players { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .player {
+    display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: 9px;
+    background: var(--panel-2); border: 1px solid var(--line); min-width: 0; transition: border-color .15s, background .15s;
+  }
+  .player .swatch { width: 14px; height: 14px; border-radius: 4px; flex-shrink: 0; }
+  .player .pname { font-size: 13px; font-weight: 750; white-space: nowrap; }
+  .player .pstats { font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .player .ptag { margin-left: auto; font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; padding: 2px 6px; border-radius: 5px; white-space: nowrap; }
+  .player.p0.active { border-color: var(--p0); background: rgba(236,118,118,0.09); }
+  .player.p1.active { border-color: var(--p1); background: rgba(91,155,213,0.09); }
+  .player.p0 .ptag { background: rgba(236,118,118,0.18); color: var(--p0-hi); }
+  .player.p1 .ptag { background: rgba(91,155,213,0.18); color: var(--p1-hi); }
+  .player.winner .ptag { background: var(--win); color: #142009; }
+  .player .pinfo { min-width: 0; }
+
+  /* board */
+  .board-card { padding: 12px; }
+  .board-frame { display: flex; align-items: stretch; gap: 6px; }
   .eval-bar {
-    width: 26px; border-radius: 6px; overflow: hidden; position: relative;
-    border: 1px solid var(--line); display: flex; flex-direction: column-reverse;
+    width: 24px; flex-shrink: 0; border-radius: 6px; overflow: hidden; position: relative;
+    border: 1px solid var(--line); display: flex; flex-direction: column-reverse; background: var(--p1);
   }
-  .eval-fill-p0 { background: var(--p0); width: 100%; transition: height 0.25s ease; }
-  .eval-fill-p1 { background: var(--p1); width: 100%; }
+  .eval-fill-p0 { background: var(--p0); width: 100%; transition: height 0.35s ease; flex-shrink: 0; }
+  .eval-fill-p1 { flex: 1; }
   .eval-bar-label {
-    position: absolute; left: 0; right: 0; text-align: center; font-size: 9px; font-weight: 800;
-    padding: 3px 0; color: #16210b; font-family: monospace;
+    position: absolute; left: 0; right: 0; text-align: center; font-size: 8px; font-weight: 800;
+    padding: 3px 0; font-family: ui-monospace, monospace; letter-spacing: -0.03em;
   }
-
-  .board-col { flex-shrink: 0; }
-  .board-frame { display: flex; }
-  .rank-labels { display: flex; flex-direction: column; justify-content: space-around; padding-right: 4px; }
-  .rank-labels span, .file-labels span { font-size: 10px; color: var(--text-dim); font-family: monospace; }
-  .board-and-files { display: flex; flex-direction: column; }
-  .grid { display: inline-grid; gap: 2px; background: var(--panel-2); padding: 6px; border-radius: 8px; }
-  .file-labels { display: flex; justify-content: space-around; padding-top: 4px; padding-left: 6px; padding-right: 6px; }
+  .rank-labels, .file-labels { display: grid; gap: var(--gap); }
+  .rank-labels { padding: 6px 0; width: 12px; }
+  .file-labels { padding: 3px 6px 0; }
+  .rank-labels span, .file-labels span { font-size: 10.5px; color: var(--text-faint); font-family: ui-monospace, monospace; display: flex; align-items: center; justify-content: center; }
+  .grid { display: inline-grid; gap: var(--gap); background: var(--panel-2); padding: 6px; border-radius: 10px; }
+  .board-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; min-height: 18px; font-size: 11.5px; color: var(--text-dim); }
+  .board-foot .review { color: var(--last); font-weight: 650; }
 
   .cell {
-    background: #3a3733; border-radius: 4px; cursor: pointer; position: relative;
+    background: var(--cell-empty); border-radius: 6px; position: relative;
     display: flex; align-items: center; justify-content: center; user-select: none;
+    transition: filter .1s, transform .1s;
   }
+  .cell.p0 { background: linear-gradient(160deg, var(--p0-hi), var(--p0) 45%, var(--p0-lo)); box-shadow: 0 2px 0 rgba(0,0,0,0.28); }
+  .cell.p1 { background: linear-gradient(160deg, var(--p1-hi), var(--p1) 45%, var(--p1-lo)); box-shadow: 0 2px 0 rgba(0,0,0,0.28); }
+  .cell.loaded::before { content: ''; position: absolute; inset: 3px; border-radius: 4px; border: 1.5px dashed rgba(255,255,255,0.55); pointer-events: none; }
+  .cell.clickable { cursor: pointer; }
+  .cell.clickable:hover { filter: brightness(1.12); }
+  .cell.clickable:active { transform: scale(0.96); }
   .cell.legal-hint::after {
-    content: ''; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(255,255,255,0.15);
+    content: ''; position: absolute; width: 24%; height: 24%; border-radius: 50%; background: rgba(255,255,255,0.13);
   }
-  .cell.best-move-hint { outline: 3px solid var(--accent); outline-offset: -2px; animation: pulse 1.3s ease-in-out infinite; }
-  @keyframes pulse { 0%, 100% { outline-color: var(--accent); } 50% { outline-color: #c8e6a0; } }
+  .cell.legal-hint:hover::after { background: rgba(255,255,255,0.3); }
+  .cell.last-move { box-shadow: inset 0 0 0 2px var(--last), 0 2px 0 rgba(0,0,0,0.28); }
+  .cell.best-move-hint { outline: 3px solid var(--accent); outline-offset: -1px; animation: pulse 1.3s ease-in-out infinite; z-index: 1; }
+  @keyframes pulse { 0%, 100% { outline-color: var(--accent); } 50% { outline-color: #cdeaa6; } }
+  .cell.pop { animation: pop .32s ease-out; }
+  @keyframes pop { 0% { transform: scale(0.82); filter: brightness(1.5); } 100% { transform: scale(1); filter: none; } }
+  @media (prefers-reduced-motion: reduce) { .cell.pop, .cell.best-move-hint { animation: none; } .eval-fill-p0 { transition: none; } }
 
-  .dots-container { display: flex; flex-direction: column; align-items: center; gap: 1px; pointer-events: none; }
-  .dots-row { display: flex; gap: 2px; justify-content: center; }
-  .dot { width: var(--dot-size); height: var(--dot-size); border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,0.3); flex-shrink: 0; }
+  .dots-container { display: flex; flex-direction: column; align-items: center; gap: 2px; pointer-events: none; }
+  .dots-row { display: flex; gap: 3px; justify-content: center; }
+  .dot { width: var(--dot-size); height: var(--dot-size); border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,0.35); flex-shrink: 0; }
 
-  .side-col { flex: 1 1 320px; min-width: 300px; display: flex; flex-direction: column; gap: 10px; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
-  .panel h2 { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); margin: 0 0 8px; }
+  /* engine */
+  .engine-top { display: flex; align-items: center; gap: 12px; }
+  .engine-score { font-size: 30px; font-weight: 850; letter-spacing: -0.02em; min-width: 92px; font-variant-numeric: tabular-nums; }
+  .engine-caption { font-size: 12.5px; font-weight: 650; }
+  .engine-best { font-size: 12.5px; color: var(--text-dim); margin-top: 2px; }
+  .engine-best b { color: var(--text); font-family: ui-monospace, monospace; }
+  .engine-meta { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .engine-depth, .engine-status { font-size: 11px; color: var(--text-dim); font-family: ui-monospace, monospace; }
+  .engine-status { color: var(--accent); }
+  .spinner { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 5px; animation: blink 1s ease-in-out infinite; vertical-align: 1px; }
+  @keyframes blink { 50% { opacity: 0.25; } }
+  .verdict { font-size: 12.5px; font-weight: 700; padding: 8px 10px; border-radius: 8px; margin-top: 8px; }
+  .verdict.win { background: rgba(143,201,90,0.14); color: var(--win); }
+  .verdict.loss { background: rgba(240,123,103,0.14); color: var(--loss); }
 
-  .engine-readout { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
-  .engine-score { font-size: 24px; font-weight: 800; }
-  .engine-depth { font-size: 11px; color: var(--text-dim); font-family: monospace; }
-  .engine-best { font-size: 12px; color: var(--text-dim); margin-bottom: 6px; }
-  .engine-status { font-size: 11px; color: var(--accent); font-family: monospace; }
-  .verdict { font-size: 12px; font-weight: 700; padding: 7px 9px; border-radius: 7px; margin-top: 6px; }
-  .verdict.win { background: rgba(129,182,76,0.15); color: var(--win); }
-  .verdict.loss { background: rgba(232,96,76,0.15); color: var(--loss); }
-  .solver-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .solver-status { font-size: 11px; color: var(--text-dim); font-family: monospace; }
-  .solver-note { font-size: 11px; color: var(--text-dim); margin-top: 6px; line-height: 1.4; }
-  .cell.solve-win::before, .cell.solve-loss::before {
-    position: absolute; top: 2px; right: 4px; font-size: 11px; font-weight: 800; pointer-events: none;
-    text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  /* solver */
+  .solver-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+  .solver-status { font-size: 11px; color: var(--text-dim); font-family: ui-monospace, monospace; }
+  .solver-note { font-size: 11px; color: var(--text-faint); margin-top: 8px; line-height: 1.45; }
+  .solve-mark { position: absolute; top: 1px; right: 4px; font-size: 12px; font-weight: 900; pointer-events: none; text-shadow: 0 1px 2px rgba(0,0,0,0.75); z-index: 2; }
+  .solve-mark.w { color: #c4f58f; }
+  .solve-mark.l { color: #ffb0a3; }
+  .cell.solve-win { box-shadow: inset 0 0 0 2px var(--win), 0 2px 0 rgba(0,0,0,0.28) !important; }
+
+  /* graph */
+  .graph-wrap { height: 84px; position: relative; }
+  #eval-graph { display: block; cursor: pointer; }
+  .gpt { position: absolute; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; pointer-events: none; box-shadow: 0 0 0 1.5px var(--panel); }
+  .gpt.cur { width: 9px; height: 9px; margin: -4.5px 0 0 -4.5px; box-shadow: 0 0 0 2px var(--last); }
+  .graph-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 11.5px; color: var(--text-faint); pointer-events: none; }
+
+  /* moves */
+  .move-list { max-height: 260px; overflow-y: auto; margin: 0 -4px; }
+  .move-row { display: grid; grid-template-columns: 30px 1fr 1fr; gap: 4px; font-size: 13px; padding: 1px 4px; border-radius: 6px; font-family: ui-monospace, monospace; }
+  .move-row:nth-child(odd) { background: rgba(255,255,255,0.025); }
+  .move-num { color: var(--text-faint); padding: 3px 0; }
+  .move-cell {
+    justify-self: start; display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 5px;
+    cursor: pointer; border: 0; background: transparent; color: var(--text); font: inherit;
   }
-  .cell.solve-win::before { content: '✓'; color: #b6f07c; }
-  .cell.solve-loss::before { content: '✕'; color: #ff8a78; }
-  .cell.solve-win { box-shadow: inset 0 0 0 2px #81b64c !important; }
-
-  .move-list { max-height: 300px; overflow-y: auto; }
-  .move-row { display: grid; grid-template-columns: 28px 1fr 1fr; gap: 6px; font-size: 12.5px; padding: 3px 4px; border-radius: 5px; font-family: monospace; }
-  .move-row:hover { background: var(--panel-2); }
-  .move-num { color: var(--text-dim); }
-  .move-cell { padding: 1px 6px; border-radius: 4px; cursor: pointer; }
-  .move-cell.active { background: var(--accent); color: #16210b; font-weight: 700; }
+  .move-cell:hover { background: var(--line); }
+  .move-cell .mdot { width: 7px; height: 7px; border-radius: 2px; }
+  .move-cell.active { background: var(--accent); color: #142009; font-weight: 800; }
   .move-cell.empty { visibility: hidden; }
+  .moves-empty { font-size: 12px; color: var(--text-faint); padding: 4px 0 6px; }
+  .move-nav { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+  .move-nav .btn { justify-content: center; padding: 6px 0; font-size: 13px; }
 
-  .move-nav { display: flex; gap: 4px; margin-top: 8px; }
-  .move-nav button { flex: 1; }
+  /* help */
+  details.help { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 10px; max-width: 860px; }
+  details.help summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-dim); }
+  details.help summary:hover { color: var(--text); }
+  details.help div { font-size: 12px; color: var(--text-dim); line-height: 1.55; }
+  details.help p { margin: 8px 0; }
+  details.help b { color: var(--text); }
 
-  .graph-wrap { height: 60px; }
-
-  .status-line { font-size: 12px; color: var(--text-dim); text-align: center; padding: 6px 0; }
-  .to-move-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; }
-  .to-move-dot { width: 10px; height: 10px; border-radius: 50%; }
-
-  .disclaimer { font-size: 11px; color: var(--text-dim); line-height: 1.5; margin-top: 1.2rem; border-top: 1px solid var(--line); padding-top: 10px; max-width: 900px; }
+  @media (max-width: 520px) {
+    body { padding: 0.8rem 0.6rem 2rem; }
+    .btn { padding: 7px 10px; }
+    .players { gap: 6px; }
+    .player { padding: 6px 8px; }
+    .player .pstats { display: none; }
+    .engine-score { font-size: 26px; min-width: 76px; }
+  }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="eyebrow">Chain Reaction</div>
-  <h1>Engine Analysis</h1>
-  <div class="sub">
-    Plays out like a real game — click a cell to move, using algebraic notation (files a→ left-to-right,
-    ranks 1→ bottom-to-top; e.g. on 5×5, a1 is bottom-left, e5 is top-right). A real minimax search with
-    alpha-beta pruning keeps deepening in a background thread for as long as the position sits still, the same
-    way a chess engine keeps thinking — not a fixed shallow guess. What it learns is kept as you move, step back
-    or undo, so revisiting a position picks up where it left off.
+  <div class="head">
+    <div>
+      <div class="eyebrow">Chain Reaction</div>
+      <h1>Engine Analysis</h1>
+      <div class="sub">Click a cell to play. The engine analyses every position in the background.</div>
+    </div>
   </div>
 
-  <div class="top-controls">
-    <div class="field"><label>Board size</label>
-      <select id="in-size">
-        <option value="4">4×4</option>
-        <option value="5" selected>5×5</option>
-        <option value="6">6×6</option>
-        <option value="7">7×7</option>
-        <option value="8">8×8</option>
-      </select>
-    </div>
+  <div class="toolbar">
+    <div class="seg" id="size-seg" role="group" aria-label="Board size"></div>
+    <select id="in-size" hidden>
+      <option value="4">4×4</option>
+      <option value="5" selected>5×5</option>
+      <option value="6">6×6</option>
+      <option value="7">7×7</option>
+      <option value="8">8×8</option>
+    </select>
     <button class="btn primary" onclick="newGame()">New game</button>
-    <button class="btn" onclick="undoMove()">Undo</button>
-    <button class="btn" id="pause-btn" onclick="togglePause()">Pause engine</button>
-    <button class="btn" id="solve-btn" onclick="startSolve()">Solve</button>
-    <span class="status-line" id="status-line" style="padding:0;"></span>
+    <button class="btn" onclick="undoMove()" title="Take back the last move">↶ Undo</button>
+    <span class="spacer"></span>
+    <button class="btn" id="pause-btn" onclick="togglePause()">❚❚ Pause engine</button>
+    <button class="btn" id="solve-btn" onclick="startSolve()" title="Prove the exact result of this position">✓ Solve</button>
   </div>
 
   <div class="layout">
-    <div class="eval-bar-wrap">
-      <div class="eval-bar" id="eval-bar" style="height: 420px;">
-        <div class="eval-fill-p1" id="eval-fill-p1" style="height:50%;"></div>
-        <div class="eval-fill-p0" id="eval-fill-p0" style="height:50%;"></div>
-        <div class="eval-bar-label" id="eval-bar-label" style="bottom: 4px;"></div>
-      </div>
-    </div>
-
-    <div class="board-col">
-      <div class="board-frame">
-        <div class="rank-labels" id="rank-labels"></div>
-        <div class="board-and-files">
-          <div class="grid" id="grid"></div>
-          <div class="file-labels" id="file-labels"></div>
+    <div class="panel board-card" id="board-card">
+      <div class="players" id="players">
+        <div class="player p0" id="player-0">
+          <span class="swatch" style="background: var(--p0)"></span>
+          <div class="pinfo"><div class="pname">Player 1</div><div class="pstats" id="pstats-0"></div></div>
+          <span class="ptag" id="ptag-0"></span>
         </div>
+        <div class="player p1" id="player-1">
+          <span class="swatch" style="background: var(--p1)"></span>
+          <div class="pinfo"><div class="pname">Player 2</div><div class="pstats" id="pstats-1"></div></div>
+          <span class="ptag" id="ptag-1"></span>
+        </div>
+      </div>
+      <div class="board-frame">
+        <div class="eval-bar" id="eval-bar" title="Engine evaluation (red = Player 1, blue = Player 2)">
+          <div class="eval-fill-p0" id="eval-fill-p0" style="height:50%;"></div>
+          <div class="eval-fill-p1" id="eval-fill-p1"></div>
+          <div class="eval-bar-label" id="eval-bar-label" style="bottom: 3px;"></div>
+        </div>
+        <div class="rank-labels" id="rank-labels"></div>
+        <div class="grid" id="grid"></div>
+      </div>
+      <div class="file-labels" id="file-labels"></div>
+      <div class="board-foot">
+        <span id="status-line"></span>
+        <span class="hint-keys"><span class="kbd">←</span> <span class="kbd">→</span> step</span>
       </div>
     </div>
 
     <div class="side-col">
       <div class="panel">
-        <h2>To move</h2>
-        <div id="to-move-badge" class="to-move-badge"></div>
-      </div>
-
-      <div class="panel">
-        <h2>Engine</h2>
-        <div class="engine-readout">
-          <div class="engine-score" id="engine-score">+0.0</div>
-          <div class="engine-depth" id="engine-depth">depth 0</div>
+        <h2>Engine <span class="engine-depth" id="engine-depth"></span></h2>
+        <div class="engine-top">
+          <div class="engine-score" id="engine-score">0.0</div>
+          <div>
+            <div class="engine-caption" id="engine-caption"></div>
+            <div class="engine-best" id="engine-best"></div>
+          </div>
         </div>
-        <div class="engine-best" id="engine-best"></div>
-        <div class="engine-status" id="engine-status">idle</div>
         <div id="engine-verdict"></div>
+        <div class="engine-meta"><span class="engine-status" id="engine-status">idle</span></div>
       </div>
 
       <div class="panel" id="solver-panel" style="display:none;">
@@ -188,42 +266,55 @@
           <button class="btn" id="solver-cancel" onclick="cancelSolve(); setSolverStatus('Cancelled.');">Cancel</button>
         </div>
         <div id="solver-verdict"></div>
-        <div class="solver-note" id="solver-note">Searches every line to the end of the game, so the answer is exact,
-          not an estimate. ✓ marks a move that wins by force; ✕ marks a move that loses against best play.
-          Small boards and late positions solve quickly. Openings on 5×5 and up may never finish; cancel anytime.</div>
+        <div class="solver-note" id="solver-note">Searches every line to the end of the game, so the answer is exact.
+          ✓ = this move wins by force, ✕ = it loses against best play. Small boards and late positions are quick;
+          openings on 5×5 and up may never finish.</div>
       </div>
 
       <div class="panel">
-        <h2>Eval history</h2>
-        <div class="graph-wrap"><svg id="eval-graph" width="100%" height="60" viewBox="0 0 300 60" preserveAspectRatio="none"></svg></div>
+        <h2>Eval history <span class="engine-depth">click to jump</span></h2>
+        <div class="graph-wrap">
+          <svg id="eval-graph" width="100%" height="84" viewBox="0 0 300 84" preserveAspectRatio="none"></svg>
+          <div class="graph-empty" id="graph-empty">Play a move to start the graph</div>
+        </div>
       </div>
 
       <div class="panel">
         <h2>Moves</h2>
         <div class="move-list" id="move-list"></div>
         <div class="move-nav">
-          <button class="btn" onclick="stepTo(0)">⏮</button>
-          <button class="btn" onclick="stepBy(-1)">◀</button>
-          <button class="btn" onclick="stepBy(1)">▶</button>
-          <button class="btn" onclick="stepTo(moveHistory.length)">⏭</button>
+          <button class="btn" onclick="stepTo(0)" title="Start (Home)">⏮</button>
+          <button class="btn" onclick="stepBy(-1)" title="Back (←)">◀</button>
+          <button class="btn" onclick="stepBy(1)" title="Forward (→)">▶</button>
+          <button class="btn" onclick="stepTo(moveHistory.length)" title="Latest (End)">⏭</button>
         </div>
       </div>
     </div>
   </div>
 
-  <div class="disclaimer">
-    <b>What "forced win/loss" means here:</b> when the engine's score shows a proven mate-style result
-    (⚠️/🏆 banner above), that verdict comes from a real, complete minimax search to the depth shown — every
-    reply the opponent could make at each step was checked, not guessed. That's a genuine proof, exactly the
-    way a chess engine's "mate in N" is. Outside of that, the eval number is the engine's best current estimate
-    and can still change as it searches deeper — same as watching a chess engine's number move around before
-    it's had enough time to fully resolve the position. "#N" means the side to move wins by its Nth move.
-    Two-player only. For reference, 4×4 has been solved outright by a separate exhaustive solver: the first
-    player wins by opening in one of the four centre cells (b2, b3, c2, c3); corner and edge openings lose.
-    5×5 has not been solved — whole games run too long for a browser search to reach the end from the opening.
-  </div>
+  <details class="help">
+    <summary>How to play and read the analysis</summary>
+    <div>
+      <p><b>Rules.</b> Each player first places one cell (3 dots) — it can't be within two squares in a straight
+        line, or one diagonally, of an existing cell; the faint circles show where it's allowed. After that, click one
+        of your own cells to add a dot. At 4 dots a cell bursts, sending a dot to each neighbour and taking them over,
+        which can set off a chain. Wipe out every opponent cell to win. Dashed outlines mark cells on 3 dots (one away
+        from bursting); the yellow ring marks the last move.</p>
+      <p><b>Notation.</b> Files a→ run left to right, ranks 1→ bottom to top; on 5×5, a1 is bottom-left and e5 top-right.</p>
+      <p><b>Engine.</b> A minimax search with alpha-beta pruning that keeps deepening while the position sits
+        still, like a chess engine. The score is from Player 1's side: positive favours red, negative favours blue.
+        It's an estimate that can change with depth — except "#N", which is a proven forced win (in N of the
+        winner's moves): every reply was checked to the end. What the engine learns is kept as you move, step back
+        or undo. The green outline is its suggested move.</p>
+      <p><b>Solve</b> skips estimates entirely and searches to the end of the game, marking every move as a win or a loss.</p>
+      <p><b>Known results.</b> 4×4 has been solved: the first player wins by opening in one of the four centre
+        cells (b2, b3, c2, c3); corner and edge openings lose. 5×5 is unsolved — games run too long to search
+        from the opening.</p>
+      <p><b>Keys.</b> <span class="kbd">←</span> / <span class="kbd">→</span> step through moves,
+        <span class="kbd">Home</span> / <span class="kbd">End</span> jump to start / latest.</p>
+    </div>
+  </details>
 </div>
-
 <script>
 // ======== GAME RULES (used by the board UI) ========
 function simCloneBoard(b) {
@@ -815,7 +906,8 @@ function newGame() {
   viewIndex = 0;
   placedCount = [0, 0];
   evalHistory = [];
-  renderRankFileLabels();
+  popCells = null;
+  renderSizeSeg();
   renderBoard();
   renderMoveList();
   renderGraph();
@@ -823,20 +915,35 @@ function newGame() {
   kickAnalysis();
 }
 
-function renderRankFileLabels() {
-  var rl = document.getElementById('rank-labels');
-  var fl = document.getElementById('file-labels');
-  rl.innerHTML = ''; fl.innerHTML = '';
-  for (var r = 0; r < SIZE; r++) {
-    var s = document.createElement('span');
-    s.textContent = rankNumber(r, SIZE);
-    rl.appendChild(s);
+function renderSizeSeg() {
+  var seg = document.getElementById('size-seg');
+  seg.innerHTML = '';
+  var sel = document.getElementById('in-size');
+  for (var i = 0; i < sel.options.length; i++) {
+    var v = sel.options[i].value;
+    var b = document.createElement('button');
+    b.textContent = sel.options[i].textContent;
+    b.className = parseInt(v, 10) === SIZE ? 'on' : '';
+    b.title = 'New ' + b.textContent + ' game';
+    b.onclick = (function(val) { return function() {
+      if (parseInt(val, 10) === SIZE && moveHistory.length === 0) return;
+      if (moveHistory.length > 0 && !confirm('Start a new ' + val + '×' + val + ' game? The current game will be cleared.')) return;
+      document.getElementById('in-size').value = val; newGame();
+    }; })(v);
+    seg.appendChild(b);
   }
-  for (var c = 0; c < SIZE; c++) {
-    var s2 = document.createElement('span');
-    s2.textContent = colLetter(c);
-    fl.appendChild(s2);
-  }
+}
+
+// Board pixel size: fills the screen width on phones, and a comfortable
+// square on desktop that still leaves room for the panels beside it.
+function computeCellPx() {
+  var w = window.innerWidth, h = window.innerHeight;
+  var boardPx;
+  if (w < 880) boardPx = Math.min(w - 2 * (w <= 520 ? 10 : 16) - 24 - 24 - 12 - 12, 560);
+  else boardPx = Math.max(330, Math.min(540, h - 250, w - 420 - 32 - 60));
+  var gap = 3;
+  var cell = Math.floor((boardPx - 12 - (SIZE - 1) * gap) / SIZE);
+  return Math.max(26, Math.min(96, cell));
 }
 
 function buildDots(count) {
@@ -846,43 +953,66 @@ function buildDots(count) {
   function mkRow() { var r = document.createElement('div'); r.className = 'dots-row'; return r; }
   if (count === 1) { var r = mkRow(); r.appendChild(mkDot()); container.appendChild(r); }
   else if (count === 2) { var r = mkRow(); r.appendChild(mkDot()); r.appendChild(mkDot()); container.appendChild(r); }
-  else if (count === 3) { var t = mkRow(); t.appendChild(mkDot()); container.appendChild(t); var b = mkRow(); b.appendChild(mkDot()); b.appendChild(mkDot()); container.appendChild(b); }
+  else if (count >= 3) { var t = mkRow(); t.appendChild(mkDot()); container.appendChild(t); var b = mkRow(); b.appendChild(mkDot()); b.appendChild(mkDot()); container.appendChild(b); }
   return container;
 }
 
+var popCells = null; // cells changed by the move just played, for a brief "pop"
 function renderBoard() {
   var grid = document.getElementById('grid');
-  var cellPx = Math.max(30, Math.min(58, Math.floor(420 / SIZE)));
-  document.documentElement.style.setProperty('--dot-size', Math.max(8, Math.floor(cellPx * 0.24)) + 'px');
-  grid.style.gridTemplateColumns = 'repeat(' + SIZE + ', ' + cellPx + 'px)';
-  grid.style.gridTemplateRows = 'repeat(' + SIZE + ', ' + cellPx + 'px)';
+  var cellPx = computeCellPx();
+  lastCellPx = cellPx;
+  var tpl = 'repeat(' + SIZE + ', ' + cellPx + 'px)';
+  document.documentElement.style.setProperty('--dot-size', Math.max(7, Math.floor(cellPx * 0.2)) + 'px');
+  grid.style.gridTemplateColumns = tpl;
+  grid.style.gridTemplateRows = tpl;
+  // rank/file labels share the board's track sizes, so they always line up
+  var rl = document.getElementById('rank-labels'), fl = document.getElementById('file-labels');
+  rl.style.gridTemplateRows = tpl; fl.style.gridTemplateColumns = tpl;
+  fl.style.marginLeft = (24 + 6 + 12 + 6) + 'px';
+  rl.innerHTML = ''; fl.innerHTML = '';
+  for (var i = 0; i < SIZE; i++) {
+    var s = document.createElement('span'); s.textContent = rankNumber(i, SIZE); rl.appendChild(s);
+    var s2 = document.createElement('span'); s2.textContent = colLetter(i); fl.appendChild(s2);
+  }
+
   grid.innerHTML = '';
   var b = boardAtView();
-  var palette = ['#ef7b7b', '#5b9bd5'];
+  var player = turnAtView();
+  var placed = placedAtView();
+  var alive = simAliveCounts(b, SIZE, NUM_PLAYERS);
+  var over = placed[0] && placed[1] && (alive[0] === 0 || alive[1] === 0);
+  var last = viewIndex > 0 ? moveHistory[viewIndex - 1] : null;
   for (var r = 0; r < SIZE; r++) {
     for (var c = 0; c < SIZE; c++) {
       var el = document.createElement('div');
-      el.className = 'cell';
+      var cell = b[r][c];
+      var cls = 'cell';
+      if (cell.owner >= 0) cls += ' p' + cell.owner + (cell.dots >= 3 ? ' loaded' : '');
+      if (!over) {
+        if (!placed[player]) { if (cell.owner < 0 && !isBlockedByRadius(b, SIZE, r, c)) cls += ' clickable legal-hint'; }
+        else if (cell.owner === player) cls += ' clickable';
+      }
+      if (last && last.row === r && last.col === c) cls += ' last-move';
+      if (popCells && popCells[r * SIZE + c]) cls += ' pop';
+      el.className = cls;
       el.id = 'gc-' + r + '-' + c;
       el.style.width = cellPx + 'px';
       el.style.height = cellPx + 'px';
-      var cell = b[r][c];
-      if (cell.owner >= 0) {
-        el.style.background = palette[cell.owner];
-        el.style.boxShadow = '0 2px 0 rgba(0,0,0,0.25)';
-        if (cell.dots > 0) el.appendChild(buildDots(cell.dots));
-      }
+      el.title = toAlgebraic(r, c, SIZE);
+      if (cell.owner >= 0 && cell.dots > 0) el.appendChild(buildDots(cell.dots));
       el.onclick = (function(rr, cc) { return function() { attemptMove(rr, cc); }; })(r, c);
       grid.appendChild(el);
     }
   }
+  popCells = null;
   applySolveMarks();
+  if (lastAnalysis && lastAnalysis.move) markBestMove(lastAnalysis.move);
 }
 
 function attemptMove(r, c) {
-  // Only legal to move from the CURRENT end of the displayed history — if
-  // you've stepped back to review, a new move truncates the future, exactly
-  // like editing a PGN from partway through.
+  // Moving while reviewing an earlier position truncates the later moves,
+  // like editing a game record from partway through.
   var player = turnAtView();
   var b = boardAtView();
   var placedNow = placedAtView();
@@ -892,8 +1022,7 @@ function attemptMove(r, c) {
   }
 
   if (!placedNow[player]) {
-    // this player's opening placement
-    if (b[r][c].owner >= 0 || isBlockedByRadius(b, SIZE, r, c)) return; // illegal
+    if (b[r][c].owner >= 0 || isBlockedByRadius(b, SIZE, r, c)) return; // illegal opening placement
   } else {
     if (b[r][c].owner !== player) return; // must click your own cell
   }
@@ -901,6 +1030,10 @@ function attemptMove(r, c) {
   var newBoard = simCloneBoard(b);
   var ok = simApplyMoveChecked(newBoard, SIZE, player, r, c, NUM_PLAYERS);
   if (!ok) { alert('This move triggers a cascade that never settles and never decides the game either (extremely rare edge case) — try a different move.'); return; }
+
+  popCells = {};
+  for (var rr = 0; rr < SIZE; rr++) for (var cc = 0; cc < SIZE; cc++)
+    if (newBoard[rr][cc].owner !== b[rr][cc].owner || newBoard[rr][cc].dots !== b[rr][cc].dots) popCells[rr * SIZE + cc] = true;
 
   moveHistory = moveHistory.slice(0, viewIndex);
   boardSnapshots = boardSnapshots.slice(0, viewIndex);
@@ -910,9 +1043,11 @@ function attemptMove(r, c) {
   for (var i = 0; i < moveHistory.length; i++) placedCount[moveHistory[i].player] = 1;
   viewIndex = moveHistory.length;
   evalHistory = evalHistory.slice(0, viewIndex - 1);
+  lastAnalysis = null;
 
   renderBoard();
   renderMoveList();
+  renderGraph();
   updateStatus();
   kickAnalysis();
 }
@@ -922,10 +1057,10 @@ function undoMove() {
   viewIndex--;
   moveHistory = moveHistory.slice(0, viewIndex);
   boardSnapshots = boardSnapshots.slice(0, viewIndex);
-  // recompute placedCount from remaining history
   placedCount = [0, 0];
   for (var i = 0; i < moveHistory.length; i++) placedCount[moveHistory[i].player] = 1;
   evalHistory = evalHistory.slice(0, viewIndex);
+  lastAnalysis = null;
   renderBoard();
   renderMoveList();
   renderGraph();
@@ -934,9 +1069,13 @@ function undoMove() {
 }
 
 function stepTo(idx) {
-  viewIndex = Math.max(0, Math.min(moveHistory.length, idx));
+  var v = Math.max(0, Math.min(moveHistory.length, idx));
+  if (v === viewIndex) return;
+  viewIndex = v;
+  lastAnalysis = null;
   renderBoard();
   renderMoveList();
+  renderGraph();
   updateStatus();
   kickAnalysis();
 }
@@ -945,6 +1084,12 @@ function stepBy(delta) { stepTo(viewIndex + delta); }
 function renderMoveList() {
   var list = document.getElementById('move-list');
   list.innerHTML = '';
+  if (moveHistory.length === 0) {
+    list.innerHTML = '<div class="moves-empty">No moves yet — Player 1 places first.</div>';
+    return;
+  }
+  var colors = ['var(--p0)', 'var(--p1)'];
+  var activeEl = null;
   for (var i = 0; i < moveHistory.length; i += 2) {
     var row = document.createElement('div');
     row.className = 'move-row';
@@ -952,35 +1097,60 @@ function renderMoveList() {
     row.appendChild(num);
     for (var k = 0; k < 2; k++) {
       var idx = i + k;
-      var cellEl = document.createElement('div');
+      var cellEl = document.createElement('button');
       if (idx < moveHistory.length) {
         cellEl.className = 'move-cell' + (idx + 1 === viewIndex ? ' active' : '');
-        cellEl.textContent = moveHistory[idx].notation;
+        cellEl.innerHTML = '<span class="mdot" style="background:' + colors[moveHistory[idx].player] + '"></span>' + moveHistory[idx].notation;
         cellEl.onclick = (function(ix) { return function() { stepTo(ix); }; })(idx + 1);
+        if (idx + 1 === viewIndex) activeEl = cellEl;
       } else {
         cellEl.className = 'move-cell empty';
+        cellEl.tabIndex = -1;
       }
       row.appendChild(cellEl);
     }
     list.appendChild(row);
   }
+  // keep the current move visible inside the list (without scrolling the page)
+  if (activeEl) {
+    var top = activeEl.offsetTop - list.offsetTop, bottom = top + activeEl.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top - 4;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight + 4;
+  } else if (viewIndex === moveHistory.length) list.scrollTop = list.scrollHeight;
 }
 
 function updateStatus() {
-  var badge = document.getElementById('to-move-badge');
+  var b = boardAtView();
   var player = turnAtView();
-  var palette = ['#ef7b7b', '#5b9bd5'];
-  var alive = simAliveCounts(boardAtView(), SIZE, NUM_PLAYERS);
-  var status = document.getElementById('status-line');
-  if (viewIndex >= 2 && (alive[0] === 0 || alive[1] === 0)) {
-    var winner = alive[0] === 0 ? 1 : 0;
-    badge.innerHTML = '<span class="to-move-dot" style="background:' + palette[winner] + '"></span> Player ' + (winner+1) + ' wins';
-    status.textContent = 'Game over';
-    return;
+  var placed = placedAtView();
+  var alive = simAliveCounts(b, SIZE, NUM_PLAYERS);
+  var dotsCount = [0, 0];
+  for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) if (b[r][c].owner >= 0) dotsCount[b[r][c].owner] += b[r][c].dots;
+  var over = placed[0] && placed[1] && (alive[0] === 0 || alive[1] === 0);
+  var winner = over ? (alive[0] === 0 ? 1 : 0) : -1;
+  for (var p = 0; p < 2; p++) {
+    var card = document.getElementById('player-' + p);
+    card.classList.toggle('active', !over && p === player);
+    card.classList.toggle('winner', p === winner);
+    document.getElementById('pstats-' + p).textContent = placed[p]
+      ? alive[p] + (alive[p] === 1 ? ' cell · ' : ' cells · ') + dotsCount[p] + (dotsCount[p] === 1 ? ' dot' : ' dots')
+      : 'not placed yet';
+    var tag = '';
+    if (p === winner) tag = 'Wins';
+    else if (!over && p === player) tag = placed[p] ? 'To move' : 'Place';
+    var tagEl = document.getElementById('ptag-' + p);
+    tagEl.textContent = tag; tagEl.style.visibility = tag ? 'visible' : 'hidden';
   }
-  var label = !placedAtView()[player] ? ' (placing opening cell)' : '';
-  badge.innerHTML = '<span class="to-move-dot" style="background:' + palette[player] + '"></span> Player ' + (player+1) + ' to move' + label;
-  status.textContent = viewIndex < moveHistory.length ? 'Reviewing move ' + viewIndex + ' of ' + moveHistory.length : '';
+  var status = document.getElementById('status-line');
+  if (viewIndex < moveHistory.length) {
+    status.innerHTML = '<span class="review">Reviewing move ' + viewIndex + ' of ' + moveHistory.length + '</span> — a move here replaces the rest';
+  } else if (over) {
+    status.textContent = 'Game over — Player ' + (winner + 1) + ' wins in ' + moveHistory.length + ' moves';
+  } else if (!placed[player]) {
+    status.textContent = 'Player ' + (player + 1) + ': place your opening cell (circles show legal squares)';
+  } else {
+    status.textContent = 'Player ' + (player + 1) + ': click one of your cells to add a dot';
+  }
 }
 
 // ======== CONTINUOUS ANALYSIS (runs in a background worker) ========
@@ -1008,7 +1178,9 @@ function makeMainThreadEngine() {
 
 function togglePause() {
   paused = !paused;
-  document.getElementById('pause-btn').textContent = paused ? 'Resume engine' : 'Pause engine';
+  var pb = document.getElementById('pause-btn');
+  pb.textContent = paused ? '▶ Resume engine' : '❚❚ Pause engine';
+  pb.classList.toggle('on', paused);
   if (paused) { engine.postMessage({ type: 'stop' }); document.getElementById('engine-status').textContent = 'paused'; }
   else kickAnalysis();
 }
@@ -1025,17 +1197,21 @@ function kickAnalysis() {
   var gameOver = placedFlags[0] && placedFlags[1] && (alive[0] === 0 || alive[1] === 0);
   if (gameOver) {
     engine.postMessage({ type: 'stop' });
-    document.getElementById('engine-score').textContent = '—';
+    var winner = alive[0] === 0 ? 2 : 1;
+    var se = document.getElementById('engine-score');
+    se.textContent = winner === 1 ? '1-0' : '0-1';
+    se.style.color = winner === 1 ? 'var(--p0-hi)' : 'var(--p1-hi)';
+    document.getElementById('engine-caption').textContent = 'Player ' + winner + ' has won';
     document.getElementById('engine-depth').textContent = '';
     document.getElementById('engine-best').textContent = 'Game over.';
     document.getElementById('engine-status').textContent = '';
-    setEvalBar(0);
+    setEvalBar(winner === 1 ? WIN_SCORE : -WIN_SCORE);
     return;
   }
   if (paused) { engine.postMessage({ type: 'stop' }); document.getElementById('engine-status').textContent = 'paused'; return; }
   var ownerArr = [], dotsArr = [];
   for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) { ownerArr.push(b[r][c].owner); dotsArr.push(b[r][c].dots); }
-  document.getElementById('engine-status').textContent = 'calculating…';
+  document.getElementById('engine-status').innerHTML = '<span class="spinner"></span>thinking…';
   engine.postMessage({ type: 'analyze', id: myToken, size: SIZE, owner: ownerArr, dots: dotsArr,
                        player: turnAtView(), placed: placedFlags });
 }
@@ -1054,89 +1230,131 @@ function onEngineMessage(m) {
   applyAnalysisResult(result, player);
   var nps = m.ms > 0 ? Math.round(m.nodes / m.ms * 1000) : 0;
   var status = document.getElementById('engine-status');
-  if (m.proven) status.textContent = 'proven at depth ' + m.depth + ' · ' + (m.ms / 1000).toFixed(1) + 's';
+  if (m.proven) status.textContent = '✓ proven at depth ' + m.depth + ' · ' + (m.ms / 1000).toFixed(1) + 's';
   else if (m.done) status.textContent = 'search finished at depth ' + m.depth;
-  else if (m.ms < 200) status.textContent = 'still calculating…';
-  else status.textContent = 'still calculating… ' + (nps / 1000).toFixed(0) + 'k nodes/s · ' + (m.ms / 1000).toFixed(1) + 's';
+  else status.innerHTML = '<span class="spinner"></span>thinking' + (m.ms < 200 ? '…' : ' · ' + (nps / 1000).toFixed(0) + 'k nodes/s · ' + (m.ms / 1000).toFixed(1) + 's');
 }
 
 function winPlies(score) { return WIN_SCORE - Math.abs(score); }
+// Score text from Player 1's side: "+2.5" favours red, "−2.5" favours blue,
+// "#3" = forced win for whoever the colour says, in 3 of their moves.
+function scoreText(scoreForP0) {
+  if (Math.abs(scoreForP0) >= MATE_BOUND) return '#' + Math.ceil(winPlies(scoreForP0) / 2);
+  if (Math.abs(scoreForP0) < 0.05) return '0.0';
+  return (scoreForP0 > 0 ? '+' : '−') + Math.abs(scoreForP0).toFixed(1);
+}
 function applyAnalysisResult(result, player) {
   lastAnalysis = result;
   var scoreForP0 = player === 0 ? result.score : -result.score;
   var proven = Math.abs(result.score) >= MATE_BOUND;
-  // "#N" = the side to move wins with its Nth move from here; "-#N" = loses
-  // to the opponent's Nth move.
-  var displayScore = proven
-    ? (result.score > 0 ? '#' : '-#') + Math.ceil(winPlies(result.score) / 2)
-    : (result.score >= 0 ? '+' : '') + result.score.toFixed(1);
-  document.getElementById('engine-score').textContent = displayScore;
-  document.getElementById('engine-depth').textContent = 'depth ' + result.depth + ' · ' + result.nodes.toLocaleString() + ' nodes';
+  var fav = scoreForP0 > 0 ? 0 : 1;
+  var scoreEl = document.getElementById('engine-score');
+  scoreEl.textContent = scoreText(scoreForP0);
+  scoreEl.style.color = Math.abs(scoreForP0) < 0.05 ? 'var(--text)' : (fav === 0 ? 'var(--p0-hi)' : 'var(--p1-hi)');
+  var cap = document.getElementById('engine-caption');
+  if (proven) cap.textContent = 'Player ' + (fav + 1) + ' wins by force';
+  else if (Math.abs(scoreForP0) < 1) cap.textContent = 'Roughly even';
+  else cap.textContent = 'Player ' + (fav + 1) + (Math.abs(scoreForP0) >= 6 ? ' is clearly better' : ' is slightly better');
+  document.getElementById('engine-depth').textContent = 'depth ' + result.depth + ' · ' + fmtCount(result.nodes) + ' nodes';
   if (result.move) {
-    document.getElementById('engine-best').textContent = 'Best for Player ' + (player+1) + ': ' + toAlgebraic(result.move[0], result.move[1], SIZE);
-    clearBestHint();
-    var el = document.getElementById('gc-' + result.move[0] + '-' + result.move[1]);
-    if (el) { el.classList.add('best-move-hint'); }
+    document.getElementById('engine-best').innerHTML = 'Best for Player ' + (player+1) + ': <b>' + toAlgebraic(result.move[0], result.move[1], SIZE) + '</b>';
+    markBestMove(result.move);
   }
   var verdict = document.getElementById('engine-verdict');
   if (proven && result.score > 0) {
-    verdict.innerHTML = '<div class="verdict win">🏆 Proven forced win for Player ' + (player+1) + ' (in ' + Math.ceil(winPlies(result.score) / 2) + ' of their moves).</div>';
+    verdict.innerHTML = '<div class="verdict win">Proven: Player ' + (player+1) + ' (to move) forces a win in ' + Math.ceil(winPlies(result.score) / 2) + ' of their moves.</div>';
   } else if (proven) {
-    verdict.innerHTML = '<div class="verdict loss">⚠️ Proven forced loss for Player ' + (player+1) + ' — no move here avoids it.</div>';
+    verdict.innerHTML = '<div class="verdict loss">Proven: Player ' + (player+1) + ' (to move) loses — no move here avoids it.</div>';
   } else {
     verdict.innerHTML = '';
   }
   setEvalBar(scoreForP0);
   if (viewIndex > 0) {
-    evalHistory[viewIndex - 1] = Math.max(-30, Math.min(30, scoreForP0));
+    evalHistory[viewIndex - 1] = scoreForP0;
     renderGraph();
   }
 }
 
+function markBestMove(move) {
+  clearBestHint();
+  var el = document.getElementById('gc-' + move[0] + '-' + move[1]);
+  if (el) el.classList.add('best-move-hint');
+}
 function clearBestHint() {
   var prev = document.querySelector('.best-move-hint');
   if (prev) prev.classList.remove('best-move-hint');
 }
 
+// Maps a score to [-1, 1] smoothly, so small and large advantages both stay readable.
+function squash(scoreForP0) {
+  if (Math.abs(scoreForP0) >= MATE_BOUND) return scoreForP0 > 0 ? 1 : -1;
+  return scoreForP0 / (Math.abs(scoreForP0) + 8);
+}
 function setEvalBar(scoreForP0) {
-  var capped = Math.max(-12, Math.min(12, scoreForP0));
-  var pct = 50 + (capped / 12) * 50;
+  var pct = 50 + squash(scoreForP0) * 50;
   pct = Math.max(3, Math.min(97, pct));
+  if (Math.abs(scoreForP0) >= MATE_BOUND) pct = scoreForP0 > 0 ? 100 : 0;
   document.getElementById('eval-fill-p0').style.height = pct + '%';
-  document.getElementById('eval-fill-p1').style.height = (100 - pct) + '%';
   var label = document.getElementById('eval-bar-label');
-  if (Math.abs(scoreForP0) >= MATE_BOUND) {
-    label.textContent = scoreForP0 > 0 ? '1-0' : '0-1';
-  } else {
-    label.textContent = (scoreForP0 >= 0 ? '+' : '') + scoreForP0.toFixed(1);
-  }
-  label.style.bottom = pct > 50 ? '4px' : 'auto';
-  label.style.top = pct > 50 ? 'auto' : '4px';
-  label.style.color = pct > 50 ? '#16210b' : '#e8e6e3';
+  label.textContent = Math.abs(scoreForP0) >= MATE_BOUND ? (scoreForP0 > 0 ? '1-0' : '0-1') : scoreText(scoreForP0).replace('.0', '').replace('+', '');
+  var redSide = scoreForP0 >= 0;
+  label.style.bottom = redSide ? '3px' : 'auto';
+  label.style.top = redSide ? 'auto' : '3px';
+  label.style.color = redSide ? '#3a0d0d' : '#0b2238';
 }
 
 function renderGraph() {
   var svg = document.getElementById('eval-graph');
+  var NS = 'http://www.w3.org/2000/svg';
   svg.innerHTML = '';
-  if (evalHistory.length < 1) return;
-  var w = 300, h = 60;
+  var n = moveHistory.length;
+  document.getElementById('graph-empty').style.display = n ? 'none' : '';
+  var oldPts = svg.parentNode.querySelectorAll('.gpt');
+  for (var q = 0; q < oldPts.length; q++) oldPts[q].remove();
+  if (!n) return;
+  var w = 300, h = 84, mid = h / 2, amp = mid - 5;
+  function X(i) { return n === 1 ? w / 2 : (i / (n - 1)) * w; }
+  function Y(v) { return mid - squash(v) * amp; }
+  function el(tag, attrs) { var e = document.createElementNS(NS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); svg.appendChild(e); return e; }
+  // known points only (positions the engine has analysed)
   var pts = [];
-  for (var i = 0; i < evalHistory.length; i++) {
-    var x = evalHistory.length === 1 ? 0 : (i / (evalHistory.length - 1)) * w;
-    var v = evalHistory[i] === undefined ? 0 : evalHistory[i];
-    var y = h/2 - (v / 30) * (h/2 - 4);
-    pts.push(x + ',' + y);
+  for (var i = 0; i < n; i++) if (evalHistory[i] !== undefined) pts.push([X(i), Y(evalHistory[i])]);
+  var defs = el('defs', {});
+  var clipTop = document.createElementNS(NS, 'clipPath'); clipTop.setAttribute('id', 'clip-top');
+  var r1 = document.createElementNS(NS, 'rect'); r1.setAttribute('x', 0); r1.setAttribute('y', 0); r1.setAttribute('width', w); r1.setAttribute('height', mid);
+  clipTop.appendChild(r1); defs.appendChild(clipTop);
+  var clipBot = document.createElementNS(NS, 'clipPath'); clipBot.setAttribute('id', 'clip-bot');
+  var r2 = document.createElementNS(NS, 'rect'); r2.setAttribute('x', 0); r2.setAttribute('y', mid); r2.setAttribute('width', w); r2.setAttribute('height', mid);
+  clipBot.appendChild(r2); defs.appendChild(clipBot);
+  el('line', { x1: 0, x2: w, y1: mid, y2: mid, stroke: '#4a4641', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' });
+  if (viewIndex > 0) {
+    var vx = X(viewIndex - 1);
+    el('line', { x1: vx, x2: vx, y1: 0, y2: h, stroke: '#f2cf5b', 'stroke-width': 1.5, 'stroke-dasharray': '3 3', 'vector-effect': 'non-scaling-stroke' });
   }
-  var mid = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-  mid.setAttribute('x1', 0); mid.setAttribute('x2', w); mid.setAttribute('y1', h/2); mid.setAttribute('y2', h/2);
-  mid.setAttribute('stroke', '#3d3a36'); mid.setAttribute('stroke-width', '1');
-  svg.appendChild(mid);
-  var poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-  poly.setAttribute('points', pts.join(' '));
-  poly.setAttribute('fill', 'none');
-  poly.setAttribute('stroke', '#81b64c');
-  poly.setAttribute('stroke-width', '2');
-  svg.appendChild(poly);
+  if (pts.length) {
+    var line = pts.map(function(p) { return p[0] + ',' + p[1]; }).join(' ');
+    var area = pts[0][0] + ',' + mid + ' ' + line + ' ' + pts[pts.length - 1][0] + ',' + mid;
+    el('polygon', { points: area, fill: 'rgba(236,118,118,0.35)', 'clip-path': 'url(#clip-top)' });
+    el('polygon', { points: area, fill: 'rgba(91,155,213,0.35)', 'clip-path': 'url(#clip-bot)' });
+    el('polyline', { points: line, fill: 'none', stroke: '#d8d4cd', 'stroke-width': 1.6, 'vector-effect': 'non-scaling-stroke', 'stroke-linejoin': 'round' });
+  }
+  // point markers as HTML dots (an SVG circle would be squashed by the stretched viewBox)
+  var wrap = svg.parentNode, olds = wrap.querySelectorAll('.gpt');
+  for (var o = 0; o < olds.length; o++) olds[o].remove();
+  for (var j = 0; j < n; j++) {
+    if (evalHistory[j] === undefined) continue;
+    var d = document.createElement('span');
+    d.className = 'gpt' + (j === viewIndex - 1 ? ' cur' : '');
+    d.style.left = (X(j) / w * 100) + '%';
+    d.style.top = (Y(evalHistory[j]) / h * 100) + '%';
+    d.style.background = evalHistory[j] > 0.05 ? 'var(--p0)' : evalHistory[j] < -0.05 ? 'var(--p1)' : '#d8d4cd';
+    wrap.appendChild(d);
+  }
+  svg.onclick = function(e) {
+    var rect = svg.getBoundingClientRect();
+    var f = (e.clientX - rect.left) / rect.width;
+    stepTo(n === 1 ? 1 : Math.round(f * (n - 1)) + 1);
+  };
 }
 
 // ======== EXACT SOLVER (its own worker, so it never slows the live engine) ========
@@ -1188,11 +1406,18 @@ function clearSolve() {
 function applySolveMarks() {
   var cells = document.querySelectorAll('.cell.solve-win, .cell.solve-loss');
   for (var i = 0; i < cells.length; i++) cells[i].classList.remove('solve-win', 'solve-loss');
+  var marks = document.querySelectorAll('.solve-mark');
+  for (var k = 0; k < marks.length; k++) marks[k].remove();
   if (solveKey === null || solveKey !== positionKey()) return;
   for (var j = 0; j < solveResults.length; j++) {
-    var idx = solveResults[j][0];
+    var idx = solveResults[j][0], win = solveResults[j][1];
     var el = document.getElementById('gc-' + Math.floor(idx / SIZE) + '-' + (idx % SIZE));
-    if (el) el.classList.add(solveResults[j][1] ? 'solve-win' : 'solve-loss');
+    if (!el) continue;
+    el.classList.add(win ? 'solve-win' : 'solve-loss');
+    var mk = document.createElement('span');
+    mk.className = 'solve-mark ' + (win ? 'w' : 'l');
+    mk.textContent = win ? '✓' : '✕';
+    el.appendChild(mk);
   }
 }
 function onSolverMessage(m) {
@@ -1221,6 +1446,20 @@ function onSolverMessage(m) {
       (wins.length ? ' · winning moves: ' + wins.sort().join(', ') : ''));
   }
 }
+
+document.addEventListener('keydown', function(e) {
+  var t = e.target && e.target.tagName;
+  if (t === 'INPUT' || t === 'SELECT' || t === 'TEXTAREA' || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'ArrowLeft') { stepBy(-1); e.preventDefault(); }
+  else if (e.key === 'ArrowRight') { stepBy(1); e.preventDefault(); }
+  else if (e.key === 'Home') { stepTo(0); e.preventDefault(); }
+  else if (e.key === 'End') { stepTo(moveHistory.length); e.preventDefault(); }
+});
+var resizeTimer = null, lastCellPx = 0;
+window.addEventListener('resize', function() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(function() { if (computeCellPx() !== lastCellPx) renderBoard(); }, 120);
+});
 
 engine = makeEngine();
 newGame();
