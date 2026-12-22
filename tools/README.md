@@ -43,3 +43,27 @@ g++ -O3 -march=native -fopenmp -o layers tools/layers.cpp
 - Progress goes to `DIR/stats.csv`, one line per layer. Re-running the same
   command resumes after the last finished layer.
 - `--threads T` and `--max-layer K` are optional.
+
+### Results so far (`tools/results/`)
+
+Counts are reachable positions, with rotations and reflections merged. They
+were measured on 4 cores, 15 GB RAM and 60 GB disk.
+
+| | 4×4 (complete) | 5×5 (layers 6–28) |
+|---|---|---|
+| Positions counted | 2.45 × 10⁹ | 1.3 × 10⁹ |
+| Peak layer | 35 dots: 2.85 × 10⁸ | not reached; still ×2.2 per dot at 28 |
+| Time | 46 min | 15 min |
+
+The 5×5 extrapolation, from fitting the 4×4 curve shape and from the reachable
+share of all arrangements, is a peak around 51–54 dots of 10¹³–10¹⁵ positions,
+and **10¹⁴–10¹⁶ reachable positions in total**. At 10 bytes each that's about
+1–100 PB, and thousands of core-years to generate and solve. A full backward
+solve of 5×5 is therefore not practical.
+
+A hybrid is more realistic, as checkers was solved in 2007: a forward proof
+search (like `solve.c`) with a large disk-backed cache, plus a table for the
+high-dot endgame layers. Every arrangement with 70+ dots fits in ~150 GB at
+2 bits each, with no enumeration needed. The 4×4 proof stored about 2% of the
+reachable positions. If 5×5 is similar or better, that's 10¹¹–10¹³ positions,
+which is hard but within reach of a big machine or a small cluster.
