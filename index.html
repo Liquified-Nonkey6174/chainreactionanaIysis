@@ -609,6 +609,35 @@ function engineMain(self, sliceMs) {
   function toTT(score, ply) { return score >= MATE_BOUND ? score + ply : score <= -MATE_BOUND ? score - ply : score; }
   function fromTT(score, ply) { return score >= MATE_BOUND ? score - ply : score <= -MATE_BOUND ? score + ply : score; }
 
+
+  var QMAX = 4, TEMPO = 0.5;
+  function adjOpp(i, p) { var base = i * 4, c = NBC[i]; for (var j = 0; j < c; j++) { var o = owner[NB[base + j]]; if (o >= 0 && o !== p) return true; } return false; }
+  // Quiescence: at the search horizon, keep playing bursting moves that hit
+  // the opponent until the position is quiet, so the score isn't taken in the
+  // middle of an exchange. Stand-pat lets the side to move decline.
+  function qsearch(alpha, beta, p, ply, qd) {
+    nodes++;
+    if ((nodes & 1023) === 0 && Date.now() > deadline) timedOut = true;
+    if (timedOut) return 0;
+    var q = 1 - p;
+    var stand = evaluate(p) + TEMPO;
+    if (qd <= 0 || ply >= MAX_PLY - 1) return stand;
+    if (stand >= beta) return stand;
+    if (stand > alpha) alpha = stand;
+    var best = stand, h1 = H1, h2 = H2;
+    for (var i = 0; i < N; i++) {
+      if (owner[i] !== p || dots[i] !== 3 || !adjOpp(i, p)) continue;
+      var mark = logTop, r = apply(p, i);
+      if (r === 0) { undo(mark, h1, h2); continue; }
+      var sc = r === 2 ? WIN - ply - 1 : -qsearch(-beta, -alpha, q, ply + 1, qd - 1);
+      undo(mark, h1, h2);
+      if (timedOut) return 0;
+      if (sc > best) best = sc;
+      if (sc > alpha) alpha = sc;
+      if (alpha >= beta) break;
+    }
+    return best;
+  }
   // Negamax alpha-beta (PVS). pk bit0/bit1 = player 0/1 has made their
   // opening placement. Returns the score for player p; best move in bestAtPly[ply].
   function negamax(depth, ply, alpha, beta, p, pk) {
@@ -620,7 +649,7 @@ function engineMain(self, sliceMs) {
     if (placedQ && cnt[q] === 0) return WIN - ply;
     if (placedP && cnt[p] === 0) return -(WIN - ply);
     bestAtPly[ply] = -1;
-    if (depth <= 0 || ply >= MAX_PLY - 1) return evaluate(p);
+    if (depth <= 0 || ply >= MAX_PLY - 1) return (placedP && placedQ) ? qsearch(alpha, beta, p, ply, QMAX) : evaluate(p) + TEMPO;
 
     var k1 = H1 ^ SIDE1[p] ^ PK1[pk], k2 = H2 ^ SIDE2[p] ^ PK2[pk];
     var ttMv = -1, slot = ttProbeSlot(k1, k2);
