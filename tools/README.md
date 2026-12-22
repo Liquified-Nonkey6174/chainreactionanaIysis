@@ -64,6 +64,8 @@ solve of 5×5 is therefore not practical.
 A hybrid is more realistic, as checkers was solved in 2007: a forward proof
 search (like `solve.c`) with a large disk-backed cache, plus a table for the
 high-dot endgame layers. Every arrangement with 70+ dots fits in ~150 GB at
-2 bits each, with no enumeration needed. The 4×4 proof stored about 2% of the
-reachable positions. If 5×5 is similar or better, that's 10¹¹–10¹³ positions,
-which is hard but within reach of a big machine or a small cluster.
+2 bits each (symmetry-reduced), with no enumeration needed. The 4×4 proof
+stored about 2% of the reachable positions. At the same share, 5×5 would need
+10¹²–10¹⁴ positions (10–1000 TB). Proofs usually get proportionally smaller on
+bigger boards, so the real number may be lower, but that's unmeasured. Treat it
+as a large research-scale project, not a weekend run.
