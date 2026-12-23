@@ -132,6 +132,12 @@
   .engine-meta { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
   .engine-depth, .engine-status { font-size: 11px; color: var(--text-dim); font-family: ui-monospace, monospace; }
   .engine-status { color: var(--accent); }
+  .engine-solve { margin-top: 8px; font-size: 11.5px; color: var(--text-dim); line-height: 1.45; }
+  .engine-solve b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .solve-track { height: 5px; border-radius: 3px; background: var(--panel-2); border: 1px solid var(--line); margin-top: 5px; overflow: hidden; }
+  .solve-fill { height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
+  .dots-chip { font-size: 11px; font-weight: 700; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 2px 7px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .board-foot .right { display: inline-flex; align-items: center; gap: 8px; }
   .spinner { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 5px; animation: blink 1s ease-in-out infinite; vertical-align: 1px; }
   @keyframes blink { 50% { opacity: 0.25; } }
   .verdict { font-size: 12.5px; font-weight: 700; padding: 8px 10px; border-radius: 8px; margin-top: 8px; }
@@ -185,6 +191,7 @@
     .players { gap: 6px; }
     .player { padding: 6px 8px; }
     .player .pstats { display: none; }
+    .hint-keys { display: none; }
     .engine-score { font-size: 26px; min-width: 76px; }
   }
 </style>
@@ -241,7 +248,8 @@
       <div class="file-labels" id="file-labels"></div>
       <div class="board-foot">
         <span id="status-line"></span>
-        <span class="hint-keys"><span class="kbd">←</span> <span class="kbd">→</span> step</span>
+        <span class="right"><span class="dots-chip" id="dots-chip" title="Total dots on the board / most a settled board can hold"></span>
+          <span class="hint-keys"><span class="kbd">←</span> <span class="kbd">→</span> step</span></span>
       </div>
     </div>
 
@@ -257,6 +265,7 @@
         </div>
         <div id="engine-verdict"></div>
         <div class="engine-meta"><span class="engine-status" id="engine-status">idle</span></div>
+        <div class="engine-solve" id="engine-solve"></div>
       </div>
 
       <div class="panel" id="solver-panel" style="display:none;">
@@ -1170,6 +1179,7 @@ function updateStatus() {
     var tagEl = document.getElementById('ptag-' + p);
     tagEl.textContent = tag; tagEl.style.visibility = tag ? 'visible' : 'hidden';
   }
+  document.getElementById('dots-chip').textContent = (dotsCount[0] + dotsCount[1]) + ' / ' + maxDots() + ' dots';
   var status = document.getElementById('status-line');
   if (viewIndex < moveHistory.length) {
     status.innerHTML = '<span class="review">Reviewing move ' + viewIndex + ' of ' + moveHistory.length + '</span> — a move here replaces the rest';
@@ -1218,6 +1228,7 @@ function kickAnalysis() {
   if (solveKey !== null && solveKey !== positionKey()) clearSolve();
   var myToken = ++analysisToken;
   lastAnalysis = null;
+  document.getElementById('engine-solve').innerHTML = '';
   document.getElementById('engine-verdict').innerHTML = '';
   var b = boardAtView();
   var alive = simAliveCounts(b, SIZE, NUM_PLAYERS);
@@ -1241,8 +1252,47 @@ function kickAnalysis() {
   var ownerArr = [], dotsArr = [];
   for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) { ownerArr.push(b[r][c].owner); dotsArr.push(b[r][c].dots); }
   document.getElementById('engine-status').innerHTML = '<span class="spinner"></span>thinking…';
+  renderSolveDepth(0, false);
   engine.postMessage({ type: 'analyze', id: myToken, size: SIZE, owner: ownerArr, dots: dotsArr,
-                       player: turnAtView(), placed: placedFlags });
+                       player: turnAtView(), placed: placedFlags, maxDepth: fullSolveDepth() });
+}
+// ---- How deep a search must go to settle the game outright.
+// Every move adds exactly one dot (an opening placement adds three), and a
+// settled board holds at most 3 dots per cell. From the maximum, the next
+// move's cascade can never settle, so it either wipes the opponent out or is
+// illegal: the game is over. A search at least this deep therefore reaches
+// the end of every line, so its answer is a proof, not an estimate.
+function totalDotsAtView() {
+  var b = boardAtView(), t = 0;
+  for (var r = 0; r < SIZE; r++) for (var c = 0; c < SIZE; c++) t += b[r][c].dots;
+  return t;
+}
+function maxDots() { return 3 * SIZE * SIZE; }
+function fullSolveDepth() {
+  var placed = placedAtView(), unplaced = (placed[0] ? 0 : 1) + (placed[1] ? 0 : 1);
+  var dotsAfterOpenings = totalDotsAtView() + 3 * unplaced;
+  return unplaced + (maxDots() - dotsAfterOpenings) + 1;
+}
+// dots on the board after `depth` more moves (openings first)
+function dotsAfterDepth(depth) {
+  var placed = placedAtView(), unplaced = (placed[0] ? 0 : 1) + (placed[1] ? 0 : 1);
+  var d = totalDotsAtView(), p = Math.min(depth, unplaced);
+  return Math.min(maxDots() + 1, d + 3 * p + (depth - p));
+}
+function renderSolveDepth(depth, proven) {
+  var el = document.getElementById('engine-solve');
+  var need = fullSolveDepth(), cap = maxDots();
+  if (proven) {
+    el.innerHTML = 'Solved at depth <b>' + depth + '</b>: the forced result comes within ' + depth + ' moves, so the full depth of <b>' + need + '</b> wasn\'t needed.' +
+      '<div class="solve-track"><div class="solve-fill" style="width:100%"></div></div>';
+    return;
+  }
+  var reach = dotsAfterDepth(depth);
+  var left = Math.max(0, need - depth);
+  el.innerHTML = (depth > 0 ? 'Depth <b>' + depth + '</b> looks ahead to <b>' + Math.min(reach, cap) + '</b> of ' + cap + ' dots. ' : '') +
+    'A full solve needs depth <b>' + need + '</b> (the most this game can last, reaching ' + cap + ' dots)' +
+    (depth > 0 ? ': <b>' + left + '</b> more.' : '.') +
+    '<div class="solve-track"><div class="solve-fill" style="width:' + Math.min(100, depth / need * 100).toFixed(1) + '%"></div></div>';
 }
 // Which players have made their opening placement as of the displayed move.
 function placedAtView() {
@@ -1262,6 +1312,7 @@ function onEngineMessage(m) {
   if (m.proven) status.textContent = '✓ proven at depth ' + m.depth + ' · ' + (m.ms / 1000).toFixed(1) + 's';
   else if (m.done) status.textContent = 'search finished at depth ' + m.depth;
   else status.innerHTML = '<span class="spinner"></span>thinking' + (m.ms < 200 ? '…' : ' · ' + (nps / 1000).toFixed(0) + 'k nodes/s · ' + (m.ms / 1000).toFixed(1) + 's');
+  renderSolveDepth(m.depth, m.proven);
 }
 
 function winPlies(score) { return WIN_SCORE - Math.abs(score); }
